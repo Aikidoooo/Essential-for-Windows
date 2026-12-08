@@ -803,3 +803,26 @@
   - `dotnet test tests\Essential.Core.Tests\Essential.Core.Tests.csproj -c Release`: **33 passed / 0 failed / 0 skipped**（0 警告 / 0 エラー）
   - `Build-ReleasePackage.ps1`: 終了コード `0`
   - `Essential-0.1.0-win-x64.exe` 実機起動スモーク: `WRAPPER_EXIT=0, ALIVE=True, MS=2842`、`CLEANUP_EXIT=0`
+
+---
+
+## 35. GitHub 新規リポジトリ `Essential-for-Windows` 公開および `v0.1.0` リリース疎通確認
+
+- **公開先リポジトリ / リリース URL**:
+  - リポジトリ: https://github.com/Aikidoooo/Essential-for-Windows (`public`, ブランチ `main`)
+  - 初回リリース (`v0.1.0`): https://github.com/Aikidoooo/Essential-for-Windows/releases/tag/v0.1.0
+- **リポジトリ参照更新と新規整備ファイル**:
+  - [UpdatePolicy.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.Core\Update\UpdatePolicy.cs): `DefaultRepository` と UserAgent を `Aikidoooo/Essential-for-Windows` へ更新。
+  - [WindowsInstallMetadata.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Shared\WindowsInstallMetadata.cs): `AppAboutUrl` を `https://github.com/Aikidoooo/Essential-for-Windows` へ更新。
+  - [FeatureEnginesTests.cs](D:\#AI開発\大型アプリ\Essential\Windows\tests\Essential.Core.Tests\FeatureEnginesTests.cs): 自動更新モックテストのリポジトリ参照を `Aikidoooo/Essential-for-Windows` へ更新。
+  - [.gitignore](D:\#AI開発\大型アプリ\Essential\Windows\.gitignore)（新規） / [README.md](D:\#AI開発\大型アプリ\Essential\Windows\README.md)（`v0.1.0` 構成に合わせて刷新）。
+- **公開アセット (`v0.1.0`)**:
+  - [Essential-0.1.0-win-x64.exe](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.0-win-x64.exe) (`296,656,379 bytes`, SHA-256: `7d2b44629c7437cec09ca0f64ab62f2ecd3a8de07e4c35ed25745638dc953b78`)
+  - [Essential-0.1.0-win-x64.zip](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.0-win-x64.zip) (`151,136,659 bytes`, SHA-256: `f522fb5e661c8317fdcfac85e59befb06d85b8d47c8ca33050c7ae55ab384f38`)
+  - [SHA256SUMS.txt](D:\#AI開発\大型アプリ\Essential\Windows\dist\SHA256SUMS.txt) (`188 bytes`)
+- **本番リリース疎通・自動テスト検証結果**:
+  - `dotnet test tests\Essential.Core.Tests\Essential.Core.Tests.csproj -c Release`: **33 passed / 0 failed / 0 skipped**（0 警告 / 0 エラー）
+  - 本番 `https://api.github.com/repos/Aikidoooo/Essential-for-Windows/releases/latest` に対する `GitHubUpdateRepository` 実機疎通確認:
+    - 現在版 (`0.1.0`): `CHECK_0_1_0=UpToDate | 最新版 (v0.1.0) を使用中です`
+    - 旧版想定 (`0.0.9`): `CHECK_0_0_9=UpdateAvailable | TAG=v0.1.0 | ASSET=Essential-0.1.0-win-x64.zip | SIZE=151136659 | SHA=f522fb5e661c8317fdcfac85e59befb06d85b8d47c8ca33050c7ae55ab384f38`
+    - 実 CDN からのダウンロード・SHA-256 整合性検証・ZipSlip チェック・展開ステージング: `DOWNLOAD_AND_STAGE_OK=True`
