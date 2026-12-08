@@ -1,0 +1,113 @@
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+            <SolidColorBrush x:Key="EssentialPageBackgroundBrush" Color="#F3F3F3" />
+            <SolidColorBrush x:Key="EssentialCardFillBrush" Color="#F2FFFFFF" />
+            <SolidColorBrush x:Key="EssentialCardSecondaryFillBrush" Color="#E6F5F7FA" />
+            <SolidColorBrush x:Key="EssentialCardStrokeBrush" Color="#18000000" />
+            <SolidColorBrush x:Key="EssentialDividerBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="EssentialPrimaryTextBrush" Color="#E4000000" />
+            <SolidColorBrush x:Key="EssentialSecondaryTextBrush" Color="#9D000000" />
+            <SolidColorBrush x:Key="EssentialMutedTextBrush" Color="#72000000" />
+            <SolidColorBrush x:Key="EssentialAccentBrush" Color="#0067C0" />
+            <SolidColorBrush x:Key="EssentialAccentSubtleBrush" Color="#140067C0" />
+            <SolidColorBrush x:Key="EssentialAccentForegroundBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="Transparent" />
+        </ResourceDictionary>
+
+        <ResourceDictionary x:Key="Dark">
+            <SolidColorBrush x:Key="EssentialPageBackgroundBrush" Color="#202020" />
+            <SolidColorBrush x:Key="EssentialCardFillBrush" Color="#E6252830" />
+            <SolidColorBrush x:Key="EssentialCardSecondaryFillBrush" Color="#D91D2027" />
+            <SolidColorBrush x:Key="EssentialCardStrokeBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="EssentialDividerBrush" Color="#18FFFFFF" />
+            <SolidColorBrush x:Key="EssentialPrimaryTextBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="EssentialSecondaryTextBrush" Color="#C5FFFFFF" />
+            <SolidColorBrush x:Key="EssentialMutedTextBrush" Color="#88FFFFFF" />
+            <SolidColorBrush x:Key="EssentialAccentBrush" Color="#4CC2FF" />
+            <SolidColorBrush x:Key="EssentialAccentSubtleBrush" Color="#1E4CC2FF" />
+            <SolidColorBrush x:Key="EssentialAccentForegroundBrush" Color="#000000" />
+            <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" Color="Transparent" />
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <!-- WinUI 3 Fluent タイポグラフィ -->
+    <Style x:Key="EssentialHeroTitleStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Display" />
+        <Setter Property="FontSize" Value="24" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+    </Style>
+
+    <Style x:Key="EssentialSectionTitleStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Display" />
+        <Setter Property="FontSize" Value="16" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+    </Style>
+
+    <Style x:Key="EssentialCardTitleStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+
+    <Style x:Key="EssentialMutedCaptionStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Text" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+
+    <Style x:Key="EssentialTabularMetricStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI Variable Display" />
+        <Setter Property="FontSize" Value="28" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="Typography.NumeralAlignment" Value="Tabular" />
+    </Style>
+
+    <!-- WinUI 3 Fluent カード＆コントロールスタイル -->
+    <Style x:Key="EssentialFluentCardStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource EssentialCardFillBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource EssentialCardStrokeBrush}" />
+        <Setter Property="BorderThickness" Value="1.5" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="16" />
+    </Style>
+
+    <Style x:Key="EssentialFluentSecondaryCardStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource EssentialCardSecondaryFillBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource EssentialCardStrokeBrush}" />
+        <Setter Property="BorderThickness" Value="1.5" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="Padding" Value="12" />
+    </Style>
+
+    <Style x:Key="EssentialPrimaryActionButtonStyle" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
+        <Setter Property="CornerRadius" Value="4" />
+        <Setter Property="Padding" Value="14,7" />
+        <Setter Property="MinHeight" Value="34" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <Style x:Key="EssentialSecondaryActionButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+        <Setter Property="CornerRadius" Value="4" />
+        <Setter Property="Padding" Value="12,7" />
+        <Setter Property="MinHeight" Value="34" />
+    </Style>
+
+    <Style x:Key="EssentialSubtleActionButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="CornerRadius" Value="4" />
+        <Setter Property="Padding" Value="10,6" />
+        <Setter Property="MinHeight" Value="32" />
+    </Style>
+</ResourceDictionary>

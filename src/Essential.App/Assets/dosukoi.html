@@ -1,0 +1,4109 @@
+<!DOCTYPE html>
+<html lang="ja" data-motion-fps="60">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>DOSUKOI — 言葉とリズムの格闘技</title>
+    <style>
+        @charset "UTF-8";
+
+        :root {
+            --dosukoi-bg: #0f0f1a;
+            --dosukoi-ink: #f4f7ff;
+            --dosukoi-ink-muted: rgba(214, 224, 246, 0.68);
+            --dosukoi-accent: #ff5a5f;
+            --dosukoi-accent-warm: #ff8a4c;
+            --dosukoi-gold: #f5c451;
+            --dosukoi-jade: #38d9a9;
+            --dosukoi-danger: #ff6b7a;
+            --dosukoi-border: rgba(255, 255, 255, 0.16);
+            --dosukoi-border-strong: rgba(255, 255, 255, 0.34);
+            /* Essential ホーム側と同期するニュートラルガラス変数（Android 側からも上書き注入） */
+            --essential-glass-start: rgba(46, 46, 46, 0.432);
+            --essential-glass-end: rgba(46, 46, 46, 0.189);
+            --essential-glass-edge: rgba(255, 255, 255, 0.48);
+            --essential-glass-edge-end: rgba(255, 255, 255, 0.10);
+            --essential-glass-blur: 3px;
+            --essential-motion-fps: 60;
+            --vh: 1vh;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        html,
+        body {
+            width: 100%;
+            max-width: 100vw;
+            height: 100%;
+            min-height: 100vh;
+            min-height: 100dvh;
+            overflow: hidden;
+            background-color: var(--dosukoi-bg);
+            color: var(--dosukoi-ink);
+            font-family: "Hiragino Sans", "Yu Gothic UI", "Meiryo", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            -webkit-font-smoothing: antialiased;
+            user-select: none;
+        }
+
+        input,
+        textarea {
+            user-select: text;
+        }
+
+        button {
+            font: inherit;
+            color: inherit;
+            border: 0;
+            background: none;
+            cursor: pointer;
+            touch-action: manipulation;
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        /* 3D 土俵空間ステージ（60/120fps Canvas） */
+        .background {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            background:
+                radial-gradient(circle at 50% 24%, rgba(255, 90, 95, 0.14), transparent 54%),
+                radial-gradient(circle at 50% 78%, rgba(245, 196, 81, 0.08), transparent 52%),
+                var(--dosukoi-bg);
+        }
+
+        .dosukoi-3d-canvas {
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+            pointer-events: none;
+            display: block;
+        }
+
+        /* 共通コンテナ・画面切替 */
+        .dosukoi-container {
+            position: relative;
+            z-index: 2;
+            width: 100%;
+            height: 100%;
+            min-height: 100vh;
+            min-height: 100dvh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            isolation: isolate;
+        }
+
+        .screen-section {
+            position: relative;
+            z-index: 2;
+            flex: 1 1 auto;
+            min-height: 0;
+            width: 100%;
+            height: 100%;
+            display: none;
+            flex-direction: column !important;
+            align-items: stretch !important;
+            overflow-y: auto !important;
+            overflow-x: hidden !important;
+            -webkit-overflow-scrolling: touch;
+            overscroll-behavior-y: contain;
+        }
+
+        .screen-section.active {
+            display: flex !important;
+            opacity: 1;
+            visibility: visible;
+        }
+
+        /* Progressive Motion 押下物理フィードバック */
+        .dosukoi-pressable {
+            transition: transform 220ms cubic-bezier(0.22, 1.4, 0.36, 1),
+                        box-shadow 220ms ease,
+                        border-color 220ms ease,
+                        opacity 180ms ease;
+            will-change: transform;
+            backface-visibility: hidden;
+        }
+
+        .dosukoi-pressable.is-pressing {
+            transform: scale(0.965) translateY(2px) !important;
+            opacity: 0.92;
+        }
+
+        /* ニュートラル Liquid Glass 共通サーフェス（Home トークン追従） */
+        .dosukoi-avatar-card,
+        .glass-card,
+        .glass-panel,
+        .standby-stage,
+        .lobby-card,
+        .game-status-panel,
+        .game-arena,
+        .game-sidebar,
+        .quick-profile-panel,
+        .profile-shortcut-btn,
+        .glass-btn-neon {
+            background: linear-gradient(135deg, var(--essential-glass-start), var(--essential-glass-end)) !important;
+            border: 1px solid var(--essential-glass-edge) !important;
+            border-bottom-color: var(--essential-glass-edge-end) !important;
+            backdrop-filter: blur(var(--essential-glass-blur));
+            -webkit-backdrop-filter: blur(var(--essential-glass-blur));
+        }
+
+        /* =========================================================
+           1. イントロ画面（3D カルーセルカード ＋ 称号舞台）
+           ========================================================= */
+        .dosukoi-intro-screen {
+            position: relative;
+            width: 100%;
+            min-height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px 20px calc(86px + env(safe-area-inset-bottom));
+        }
+
+        .dosukoi-intro-stage {
+            position: relative;
+            width: min(100%, 440px);
+            min-height: min(72vh, 520px);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 14px;
+            perspective: 1100px;
+            perspective-origin: 50% 40%;
+            padding-bottom: 12px;
+        }
+
+        .dosukoi-cards-cluster {
+            position: relative;
+            width: 100%;
+            height: clamp(205px, 34vh, 265px);
+            margin-bottom: 6px;
+            transform-style: preserve-3d;
+        }
+
+        .dosukoi-avatar-card {
+            position: absolute;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            border-radius: 28px;
+            box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+            transform-style: preserve-3d;
+            backface-visibility: hidden;
+            overflow: hidden;
+            transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+            --tilt-rx: 0deg;
+            --tilt-ry: 0deg;
+        }
+
+        /* ポインター追従スペキュラーハイライト */
+        .dosukoi-avatar-card::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            background: radial-gradient(circle at var(--glare-x, 50%) var(--glare-y, 35%),
+                rgba(255, 255, 255, 0.26),
+                transparent 60%);
+            pointer-events: none;
+        }
+
+        .dosukoi-avatar-card-center {
+            left: 50%;
+            top: 8px;
+            width: clamp(118px, 30vw, 152px);
+            height: clamp(168px, 42vw, 212px);
+            z-index: 4;
+            animation: dosukoiCardCenterIn 0.65s cubic-bezier(0.2, 0.9, 0.25, 1) both;
+        }
+
+        .dosukoi-avatar-card-left {
+            left: 4%;
+            top: 32px;
+            width: clamp(96px, 24vw, 126px);
+            height: clamp(142px, 34vw, 178px);
+            z-index: 2;
+            animation: dosukoiCardLeftIn 0.65s cubic-bezier(0.2, 0.9, 0.25, 1) 0.08s both;
+        }
+
+        .dosukoi-avatar-card-right {
+            right: 4%;
+            top: 32px;
+            width: clamp(96px, 24vw, 126px);
+            height: clamp(142px, 34vw, 178px);
+            z-index: 2;
+            animation: dosukoiCardRightIn 0.65s cubic-bezier(0.2, 0.9, 0.25, 1) 0.14s both;
+        }
+
+        .dosukoi-avatar {
+            width: 58%;
+            aspect-ratio: 1;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            background: radial-gradient(circle at 32% 30%, rgba(255, 122, 112, 0.26), rgba(245, 196, 81, 0.08));
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            transform: translateZ(20px);
+        }
+
+        .dosukoi-avatar svg {
+            width: 62%;
+            height: 62%;
+            stroke: #f8faff;
+            fill: none;
+            stroke-width: 1.75;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        .dosukoi-card-rank {
+            font-size: 0.66rem;
+            font-weight: 800;
+            letter-spacing: 0.2em;
+            color: rgba(244, 247, 255, 0.72);
+            transform: translateZ(14px);
+        }
+
+        .dosukoi-intro-title {
+            font-size: clamp(2.85rem, 13vw, 4.4rem);
+            font-weight: 900;
+            line-height: 0.95;
+            letter-spacing: 0.12em;
+            text-align: center;
+            color: #ffffff;
+            text-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+            animation: dosukoiRiseIn 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.06s both;
+        }
+
+        .dosukoi-intro-subtitle {
+            font-size: clamp(0.88rem, 3.6vw, 1.05rem);
+            font-weight: 600;
+            letter-spacing: 0.24em;
+            color: rgba(255, 224, 184, 0.88);
+            text-align: center;
+            animation: dosukoiRiseIn 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both;
+        }
+
+        .dosukoi-play-button {
+            margin-top: 8px;
+            width: min(100%, 280px);
+            min-height: 56px;
+            border-radius: 999px;
+            background: linear-gradient(135deg, var(--dosukoi-accent), var(--dosukoi-accent-warm));
+            color: #ffffff;
+            font-size: 1.08rem;
+            font-weight: 800;
+            letter-spacing: 0.18em;
+            box-shadow: 0 14px 32px rgba(255, 90, 95, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.42);
+            animation: dosukoiRiseIn 0.58s cubic-bezier(0.22, 1, 0.36, 1) 0.22s both;
+        }
+
+        .dosukoi-intro-screen.is-exiting {
+            transition: opacity 0.48s ease, transform 0.48s cubic-bezier(0.2, 0.8, 0.2, 1);
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        /* =========================================================
+           2. ルーム選択画面（スマホ 1 画面完結＋3D カード）
+           ========================================================= */
+        .dosukoi-room-screen {
+            position: relative;
+            width: 100%;
+            min-height: 100%;
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            justify-content: flex-start;
+            padding: 20px 18px calc(92px + env(safe-area-inset-bottom));
+            gap: 14px;
+            perspective: 1000px;
+        }
+
+        .dosukoi-room-screen.is-visible {
+            display: flex;
+        }
+
+        .dosukoi-thrones {
+            position: relative;
+            width: min(100%, 420px);
+            height: 76px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 16px;
+            pointer-events: none;
+            perspective: 800px;
+            z-index: 1;
+        }
+
+        .dosukoi-throne {
+            width: 54px;
+            height: 68px;
+            display: grid;
+            place-items: center;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            border-radius: 18px;
+            background: linear-gradient(145deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.03));
+            box-shadow: 0 12px 24px rgba(0, 0, 0, 0.3);
+            transform: translateZ(-20px) scale(var(--throne-depth, 0.9));
+            animation: dosukoiThroneFloat 3.8s ease-in-out infinite alternate;
+        }
+
+        .throne-left { --throne-depth: 0.84; transform: rotateY(16deg) scale(0.84); animation-delay: -0.6s; }
+        .throne-center { --throne-depth: 1; transform: translateY(-6px); }
+        .throne-right { --throne-depth: 0.84; transform: rotateY(-16deg) scale(0.84); animation-delay: -1.3s; }
+
+        .dosukoi-throne-icon {
+            font-size: 1.45rem;
+            line-height: 1;
+        }
+
+        .hero-section {
+            width: min(100%, 480px);
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 6px;
+            z-index: 2;
+        }
+
+        .hero-title {
+            font-size: clamp(2.4rem, 11vw, 3.6rem);
+            font-weight: 900;
+            letter-spacing: 0.12em;
+            line-height: 1;
+            color: #ffffff;
+        }
+
+        .hero-subtitle {
+            font-size: 0.86rem;
+            letter-spacing: 0.22em;
+            color: rgba(255, 224, 184, 0.82);
+        }
+
+        .room-player-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 14px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            background: rgba(255, 255, 255, 0.08);
+            font-size: 0.82rem;
+            font-weight: 700;
+            color: #f4f7ff;
+            z-index: 2;
+        }
+
+        .room-player-pill .pill-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--dosukoi-gold);
+        }
+
+        .room-choice-hint {
+            font-size: 0.84rem;
+            color: var(--dosukoi-ink-muted);
+            text-align: center;
+            z-index: 2;
+        }
+
+        .menu-cards-container {
+            width: min(100%, 520px);
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 14px;
+            z-index: 2;
+        }
+
+        @media (min-width: 720px) {
+            .menu-cards-container {
+                grid-template-columns: 1fr 1fr;
+                max-width: 760px;
+            }
+        }
+
+        .glass-card {
+            position: relative;
+            border-radius: 26px;
+            padding: 20px 20px;
+            box-shadow: 0 18px 36px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+            transform-style: preserve-3d;
+            transition: transform 240ms cubic-bezier(0.22, 1.3, 0.36, 1), border-color 200ms ease;
+        }
+
+        .card-content {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .card-kicker {
+            font-size: 0.65rem;
+            font-weight: 800;
+            letter-spacing: 0.22em;
+            color: var(--dosukoi-gold);
+        }
+
+        .card-content h2 {
+            font-size: clamp(1.24rem, 4.8vw, 1.55rem);
+            font-weight: 800;
+            letter-spacing: 0.04em;
+            color: #ffffff;
+        }
+
+        .card-content p {
+            font-size: 0.84rem;
+            color: var(--dosukoi-ink-muted);
+            line-height: 1.45;
+        }
+
+        .create-card-cta {
+            margin-top: 10px;
+            align-self: flex-start;
+            padding: 10px 16px;
+            border-radius: 14px;
+            background: linear-gradient(135deg, var(--dosukoi-accent), var(--dosukoi-accent-warm));
+            color: #fff;
+            font-size: 0.86rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
+            box-shadow: 0 10px 22px rgba(255, 90, 95, 0.28);
+        }
+
+        .input-group {
+            margin-top: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .room-code-input-wrap {
+            position: relative;
+            width: 100%;
+            display: flex;
+            align-items: center;
+        }
+
+        .glass-input-lg {
+            width: 100%;
+            min-height: 50px;
+            padding: 10px 52px 10px 16px;
+            border-radius: 16px;
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            background: rgba(10, 12, 24, 0.62);
+            color: #ffffff;
+            font-size: 1.25rem;
+            font-weight: 800;
+            letter-spacing: 0.28em;
+            text-align: center;
+            text-transform: uppercase;
+            font-variant-numeric: tabular-nums;
+            outline: none;
+            transition: border-color 200ms ease, transform 200ms ease;
+        }
+
+        .glass-input-lg:focus {
+            border-color: var(--dosukoi-accent-warm);
+        }
+
+        .input-icon-button {
+            position: absolute;
+            right: 6px;
+            width: 38px;
+            height: 38px;
+            display: grid;
+            place-items: center;
+            border-radius: 12px;
+            background: rgba(255, 255, 255, 0.1);
+            color: #f4f7ff;
+        }
+
+        .input-icon-button svg {
+            width: 20px;
+            height: 20px;
+            stroke: currentColor;
+            fill: none;
+            stroke-width: 1.9;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        .glass-btn-primary {
+            width: 100%;
+            min-height: 48px;
+            border-radius: 16px;
+            background: linear-gradient(135deg, rgba(255, 255, 255, 0.94), rgba(226, 234, 255, 0.88));
+            color: #101426;
+            font-size: 0.95rem;
+            font-weight: 800;
+            letter-spacing: 0.08em;
+            box-shadow: 0 10px 24px rgba(0, 0, 0, 0.26);
+        }
+
+        .field-assist {
+            min-height: 16px;
+            font-size: 0.74rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        /* =========================================================
+           3. 対戦待機場画面
+           ========================================================= */
+        #dosukoiWaitingScreen {
+            padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
+        }
+
+        .fighter-orbit {
+            position: fixed;
+            inset: 0;
+            z-index: 1;
+            pointer-events: none;
+            overflow: hidden;
+            perspective: 820px;
+        }
+
+        .fighter-orbit .fighter-seat {
+            position: absolute;
+            left: var(--seat-x);
+            top: var(--seat-y);
+            width: var(--seat-width, 76px);
+            height: calc(var(--seat-width, 76px) * 1.24);
+            display: grid;
+            place-items: center;
+            border-radius: 22px;
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            background: rgba(255, 255, 255, 0.08);
+            opacity: var(--seat-opacity, 0.35);
+            transform: translate(-50%, -50%) scale(var(--seat-scale, 0.85)) rotateY(var(--seat-angle, 0deg));
+            transition: left 480ms cubic-bezier(0.22, 1, 0.36, 1),
+                        top 480ms cubic-bezier(0.22, 1, 0.36, 1),
+                        transform 480ms cubic-bezier(0.22, 1, 0.36, 1),
+                        border-color 320ms ease,
+                        box-shadow 320ms ease;
+        }
+
+        .fighter-orbit .fighter-seat.is-self {
+            display: none;
+        }
+
+        .fighter-orbit .fighter-seat.is-starter {
+            border-color: var(--dosukoi-gold);
+            background: rgba(255, 90, 95, 0.26);
+            box-shadow: 0 0 24px rgba(255, 138, 76, 0.5);
+            opacity: 0.9 !important;
+        }
+
+        .fighter-seat-avatar {
+            font-size: 1.5rem;
+            animation: dosukoiSeatFloat 3.6s ease-in-out var(--float-delay, 0s) infinite alternate;
+        }
+
+        .waiting-shell {
+            position: relative;
+            z-index: 2;
+            width: min(100%, 560px);
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        .waiting-command-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .waiting-overline {
+            display: block;
+            font-size: 0.64rem;
+            font-weight: 800;
+            letter-spacing: 0.2em;
+            color: var(--dosukoi-gold);
+        }
+
+        .waiting-command-row h1 {
+            margin-top: 3px;
+            font-size: clamp(1.45rem, 6vw, 1.9rem);
+            font-weight: 800;
+        }
+
+        .sync-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 8px 12px;
+            border-radius: 999px;
+            border: 1px solid rgba(56, 217, 169, 0.35);
+            background: rgba(56, 217, 169, 0.12);
+            color: #b2f7e2;
+            font-size: 0.64rem;
+            font-weight: 800;
+            letter-spacing: 0.1em;
+        }
+
+        .sync-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--dosukoi-jade);
+            animation: dosukoiPulse 1.8s ease-in-out infinite;
+        }
+
+        .lobby-card {
+            border-radius: 24px;
+            padding: 18px;
+            box-shadow: 0 16px 34px rgba(0, 0, 0, 0.28);
+        }
+
+        .lobby-card-heading,
+        .card-header-flex {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+        }
+
+        .card-header-sm {
+            display: block;
+            font-size: 0.62rem;
+            font-weight: 800;
+            letter-spacing: 0.2em;
+            color: var(--dosukoi-gold);
+        }
+
+        .lobby-card-heading p {
+            margin-top: 4px;
+            font-size: 0.78rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .copy-icon-btn {
+            min-height: 38px;
+            padding: 0 14px;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.26);
+            background: rgba(255, 255, 255, 0.1);
+            font-size: 0.78rem;
+            font-weight: 700;
+        }
+
+        .copy-icon-btn.copied {
+            border-color: var(--dosukoi-jade);
+            background: rgba(56, 217, 169, 0.22);
+            color: #c3fae8;
+        }
+
+        .neon-id-display {
+            margin-top: 14px;
+            padding: 14px 12px;
+            border-radius: 18px;
+            background: rgba(8, 10, 22, 0.62);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            perspective: 700px;
+        }
+
+        .neon-value {
+            font-size: clamp(1.9rem, 9.5vw, 2.75rem);
+            font-weight: 900;
+            letter-spacing: 0.22em;
+            font-variant-numeric: tabular-nums;
+            color: #ffffff;
+            text-indent: 0.22em;
+        }
+
+        .neon-value.flip-in {
+            animation: dosukoiFlipReveal 0.55s cubic-bezier(0.22, 1.3, 0.36, 1) both;
+        }
+
+        .members-card h2 {
+            margin-top: 3px;
+            font-size: 1rem;
+            font-weight: 800;
+        }
+
+        .member-count-badge {
+            padding: 6px 11px;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.1);
+            font-size: 0.76rem;
+            font-weight: 800;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .members-list-container {
+            margin-top: 14px;
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 9px;
+        }
+
+        @media (max-width: 350px) {
+            .members-list-container {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .menu-item-chip {
+            min-width: 0;
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            padding: 10px;
+            border-radius: 16px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.07);
+            animation: dosukoiChipIn 0.34s cubic-bezier(0.22, 1.3, 0.36, 1) both;
+        }
+
+        .menu-item-chip .avatar-emoji {
+            width: 34px;
+            height: 34px;
+            flex: 0 0 auto;
+            display: grid;
+            place-items: center;
+            border-radius: 11px;
+            background: rgba(255, 255, 255, 0.12);
+            font-size: 1.05rem;
+        }
+
+        .member-copy {
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .member-copy strong {
+            font-size: 0.82rem;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .member-copy small {
+            font-size: 0.66rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .host-badge {
+            margin-left: auto;
+            padding: 3px 6px;
+            border-radius: 6px;
+            background: rgba(245, 196, 81, 0.18);
+            color: var(--dosukoi-gold);
+            font-size: 0.56rem;
+            font-weight: 900;
+            letter-spacing: 0.08em;
+        }
+
+        .waiting-slot {
+            border-style: dashed;
+            color: rgba(214, 224, 246, 0.5);
+            font-size: 0.74rem;
+        }
+
+        .slot-pulse {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.35);
+            animation: dosukoiPulse 1.8s ease-in-out infinite;
+        }
+
+        .neon-actions {
+            display: grid;
+            grid-template-columns: 0.75fr 1.25fr;
+            gap: 10px;
+            margin-top: 4px;
+        }
+
+        .neon-btn-outline,
+        .neon-btn-primary {
+            min-height: 52px;
+            padding: 0 14px;
+            border-radius: 18px;
+            font-size: 0.9rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
+        }
+
+        .neon-btn-outline {
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            background: rgba(255, 255, 255, 0.07);
+        }
+
+        .neon-btn-primary {
+            background: linear-gradient(135deg, var(--dosukoi-accent), var(--dosukoi-accent-warm));
+            color: #ffffff;
+            box-shadow: 0 12px 26px rgba(255, 90, 95, 0.3);
+        }
+
+        .neon-btn-primary:disabled {
+            opacity: 0.45;
+            box-shadow: none;
+        }
+
+        /* =========================================================
+           4. メイン対戦アリーナ画面（スマホ・PC両対応）
+           ========================================================= */
+        #dosukoiGameScreen {
+            padding: 12px 14px calc(22px + env(safe-area-inset-bottom));
+        }
+
+        .game-shell {
+            position: relative;
+            z-index: 2;
+            width: min(100%, 680px);
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 11px;
+        }
+
+        /* 上部 HUD（部屋ID＋フェーズ進行＋退出） */
+        .game-hud {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+
+        .hud-room-chip {
+            padding: 7px 11px;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            background: rgba(255, 255, 255, 0.08);
+            font-size: 0.72rem;
+            font-weight: 800;
+            letter-spacing: 0.12em;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .phase-stepper {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            padding: 5px 8px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(12, 14, 28, 0.56);
+        }
+
+        .phase-step {
+            padding: 4px 8px;
+            border-radius: 999px;
+            font-size: 0.66rem;
+            font-weight: 700;
+            color: var(--dosukoi-ink-muted);
+            transition: background 260ms ease, color 260ms ease, transform 260ms cubic-bezier(0.22, 1.4, 0.36, 1);
+        }
+
+        .phase-step.is-active {
+            background: linear-gradient(135deg, var(--dosukoi-accent), var(--dosukoi-accent-warm));
+            color: #ffffff;
+            transform: scale(1.04);
+        }
+
+        .game-exit-btn {
+            min-height: 36px;
+            padding: 0 12px;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            background: rgba(255, 255, 255, 0.08);
+            font-size: 0.76rem;
+            font-weight: 700;
+        }
+
+        /* 参加プレイヤーのライブ状態ストリップ */
+        .game-players-strip {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            overflow-x: auto;
+            padding: 2px 1px;
+            scrollbar-width: none;
+        }
+
+        .game-players-strip::-webkit-scrollbar {
+            display: none;
+        }
+
+        .player-live-pill {
+            flex: 0 0 auto;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 10px;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            background: rgba(255, 255, 255, 0.06);
+            font-size: 0.74rem;
+            transition: border-color 240ms ease, background 240ms ease, transform 240ms ease;
+        }
+
+        .player-live-pill.is-starter {
+            border-color: rgba(245, 196, 81, 0.65);
+            background: rgba(245, 196, 81, 0.14);
+        }
+
+        .player-live-pill.is-done {
+            border-color: rgba(56, 217, 169, 0.6);
+            background: rgba(56, 217, 169, 0.14);
+        }
+
+        .player-live-pill .pill-tag {
+            padding: 2px 5px;
+            border-radius: 6px;
+            font-size: 0.6rem;
+            font-weight: 800;
+            background: rgba(255, 255, 255, 0.14);
+        }
+
+        .player-live-pill.is-starter .pill-tag {
+            background: var(--dosukoi-gold);
+            color: #1a1204;
+        }
+
+        .player-live-pill.is-done .pill-tag {
+            background: var(--dosukoi-jade);
+            color: #052018;
+        }
+
+        /* 可視ゲーム状況ステータスバナー */
+        .game-status-panel {
+            padding: 12px 15px;
+            border-radius: 20px;
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24);
+            perspective: 600px;
+        }
+
+        .game-status-text {
+            font-size: 0.94rem;
+            font-weight: 800;
+            line-height: 1.4;
+            color: #ffffff;
+        }
+
+        .game-status-text.status-flip {
+            animation: dosukoiFlipReveal 0.42s cubic-bezier(0.22, 1.3, 0.36, 1) both;
+        }
+
+        /* 対戦ステージ本体 */
+        .game-arena {
+            width: 100%;
+            border-radius: 26px;
+            padding: 16px 14px;
+            box-shadow: 0 20px 44px rgba(0, 0, 0, 0.34);
+            perspective: 950px;
+            overflow: hidden;
+        }
+
+        .phase-wrapper {
+            display: none;
+            width: 100%;
+            flex-direction: column;
+            align-items: center;
+            gap: 11px;
+            transform-style: preserve-3d;
+        }
+
+        .phase-wrapper.active {
+            display: flex;
+            animation: dosukoiPhase3DEnter 0.46s cubic-bezier(0.22, 1.25, 0.36, 1) both;
+        }
+
+        .dosukoi-logo-anim {
+            font-size: clamp(2.1rem, 9.5vw, 3.2rem);
+            font-weight: 900;
+            letter-spacing: 0.08em;
+            line-height: 1.02;
+            color: #ffffff;
+            text-shadow: 0 10px 28px rgba(255, 90, 95, 0.36);
+            animation: dosukoiLogoPulse 2.4s ease-in-out infinite alternate;
+        }
+
+        .phase-heading {
+            font-size: clamp(1.35rem, 5.8vw, 1.75rem);
+            font-weight: 800;
+            text-align: center;
+        }
+
+        .phase-support {
+            font-size: 0.82rem;
+            color: var(--dosukoi-ink-muted);
+            text-align: center;
+            line-height: 1.45;
+        }
+
+        /* Phase 1: どすこい入力＆五十音タップパレット */
+        .dosukoi-controls {
+            width: 100%;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .input-action-row {
+            width: 100%;
+            display: grid;
+            grid-template-columns: 78px minmax(0, 1fr);
+            gap: 10px;
+            align-items: stretch;
+        }
+
+        .glass-input-giant {
+            width: 78px;
+            height: 64px;
+            border-radius: 20px;
+            border: 1.5px solid rgba(255, 255, 255, 0.28);
+            background: rgba(10, 12, 24, 0.68);
+            color: #ffffff;
+            font-size: 2.15rem;
+            font-weight: 900;
+            text-align: center;
+            outline: none;
+            transition: border-color 200ms ease, transform 200ms cubic-bezier(0.22, 1.4, 0.36, 1);
+        }
+
+        .glass-input-giant:focus {
+            border-color: var(--dosukoi-accent);
+            transform: scale(1.03);
+        }
+
+        .glass-btn-action {
+            min-height: 50px;
+            padding: 0 18px;
+            border-radius: 20px;
+            background: linear-gradient(135deg, var(--dosukoi-accent), var(--dosukoi-accent-warm));
+            color: #ffffff;
+            font-size: 1.04rem;
+            font-weight: 900;
+            letter-spacing: 0.1em;
+            box-shadow: 0 12px 26px rgba(255, 90, 95, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+        }
+
+        .glass-btn-action:disabled {
+            opacity: 0.48;
+            box-shadow: none;
+        }
+
+        .kana-palette-wrap {
+            width: 100%;
+            padding: 8px;
+            border-radius: 18px;
+            background: rgba(8, 10, 22, 0.45);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .kana-tabs {
+            display: flex;
+            gap: 6px;
+        }
+
+        .kana-tab-btn {
+            flex: 1;
+            min-height: 29px;
+            border-radius: 9px;
+            font-size: 0.72rem;
+            font-weight: 700;
+            background: rgba(255, 255, 255, 0.06);
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .kana-tab-btn.is-active {
+            background: rgba(255, 255, 255, 0.18);
+            color: #ffffff;
+        }
+
+        .kana-grid {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 5px;
+        }
+
+        .kana-key {
+            min-height: 32px;
+            border-radius: 9px;
+            background: rgba(255, 255, 255, 0.09);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            color: #ffffff;
+            font-size: 0.92rem;
+            font-weight: 700;
+            box-shadow: 0 2px 0 rgba(0, 0, 0, 0.3);
+        }
+
+        .kana-key.is-selected {
+            background: linear-gradient(135deg, var(--dosukoi-accent), var(--dosukoi-accent-warm));
+            border-color: rgba(255, 255, 255, 0.55);
+            transform: translateY(-1px);
+        }
+
+        .kana-key:disabled {
+            opacity: 0.22;
+            cursor: default;
+            box-shadow: none;
+        }
+
+        .dosukoi-wait-card {
+            width: 100%;
+            padding: 18px 14px;
+            border-radius: 20px;
+            background: rgba(255, 255, 255, 0.06);
+            border: 1px dashed rgba(255, 255, 255, 0.2);
+            text-align: center;
+            font-size: 0.9rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        /* Phase 2: 数字選択 3D キーキャップグリッド */
+        .number-grid-container {
+            width: 100%;
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .number-btn {
+            min-height: 68px;
+            border-radius: 20px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            background: rgba(255, 255, 255, 0.09);
+            color: #ffffff;
+            font-size: 1.55rem;
+            font-weight: 900;
+            font-variant-numeric: tabular-nums;
+            box-shadow: 0 6px 0 rgba(6, 8, 18, 0.55), 0 12px 22px rgba(0, 0, 0, 0.24);
+            transform: translateZ(0);
+            transition: transform 220ms cubic-bezier(0.22, 1.4, 0.36, 1),
+                        background 220ms ease,
+                        box-shadow 220ms ease,
+                        border-color 220ms ease;
+        }
+
+        .number-btn.is-pressing {
+            transform: translateY(4px) scale(0.96) !important;
+            box-shadow: 0 2px 0 rgba(6, 8, 18, 0.55);
+        }
+
+        .number-btn.selected {
+            border-color: var(--dosukoi-gold);
+            background: linear-gradient(135deg, rgba(255, 90, 95, 0.72), rgba(245, 196, 81, 0.52));
+            transform: translateY(-2px) scale(1.03);
+            box-shadow: 0 8px 0 rgba(112, 26, 30, 0.6), 0 16px 32px rgba(255, 90, 95, 0.34);
+        }
+
+        /* Phase 3: 単語入力 3D 条件タイル＋文字数メーター */
+        .word-conditions {
+            width: 100%;
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+            perspective: 750px;
+        }
+
+        .condition-item {
+            min-height: 94px;
+            padding: 14px;
+            border-radius: 22px;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            background: rgba(10, 12, 26, 0.52);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            transform-style: preserve-3d;
+        }
+
+        .condition-item.flip-card {
+            animation: dosukoiCardFlip3D 0.62s cubic-bezier(0.22, 1.25, 0.36, 1) both;
+        }
+
+        .condition-item .label {
+            font-size: 0.7rem;
+            font-weight: 700;
+            letter-spacing: 0.14em;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .condition-item .value.huge {
+            font-size: clamp(2.1rem, 8.5vw, 2.75rem);
+            font-weight: 900;
+            line-height: 1.05;
+            font-variant-numeric: tabular-nums;
+            color: var(--dosukoi-gold);
+        }
+
+        .word-progress-bar {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 8px 12px;
+            border-radius: 14px;
+            background: rgba(255, 255, 255, 0.06);
+            font-size: 0.76rem;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .word-check-badge {
+            padding: 3px 8px;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.1);
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .word-check-badge.is-ok {
+            background: rgba(56, 217, 169, 0.2);
+            color: #96f2d7;
+        }
+
+        .word-action-row {
+            width: 100%;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 92px;
+            gap: 10px;
+        }
+
+        .word-action-row .glass-input-lg {
+            padding: 12px 14px;
+            font-size: 1.05rem;
+            letter-spacing: 0.04em;
+            text-align: left;
+            text-transform: none;
+        }
+
+        .word-action-row .glass-btn-action {
+            min-height: 50px;
+            padding: 0 12px;
+            border-radius: 16px;
+            font-size: 0.94rem;
+        }
+
+        .word-won-banner {
+            width: 100%;
+            padding: 16px;
+            border-radius: 20px;
+            border: 1px solid rgba(56, 217, 169, 0.45);
+            background: rgba(56, 217, 169, 0.14);
+            text-align: center;
+            font-size: 0.92rem;
+            font-weight: 800;
+            color: #c3fae8;
+        }
+
+        /* 対戦ログ＆投票パネル（縦方向・押しやすい判定UI） */
+        .game-sidebar {
+            width: 100%;
+            border-radius: 24px;
+            padding: 16px;
+            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.28);
+        }
+
+        .history-heading {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+        }
+
+        .history-heading > div > span {
+            display: block;
+            font-size: 0.62rem;
+            font-weight: 800;
+            letter-spacing: 0.2em;
+            color: var(--dosukoi-gold);
+        }
+
+        .history-heading h3 {
+            margin-top: 2px;
+            font-size: 0.96rem;
+            font-weight: 800;
+        }
+
+        .history-live-mark {
+            padding: 4px 9px;
+            border-radius: 999px;
+            background: rgba(56, 217, 169, 0.16);
+            color: #96f2d7;
+            font-size: 0.62rem;
+            font-weight: 900;
+            letter-spacing: 0.1em;
+        }
+
+        .history-scroll {
+            margin-top: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+            max-height: 290px;
+            overflow-y: auto;
+        }
+
+        .history-empty {
+            padding: 20px 10px;
+            text-align: center;
+            font-size: 0.78rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .log-item {
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+            padding: 12px 13px;
+            border-radius: 18px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.06);
+            animation: dosukoiChipIn 0.34s cubic-bezier(0.22, 1.3, 0.36, 1) both;
+        }
+
+        .log-item.pending {
+            border-color: rgba(245, 196, 81, 0.5);
+            background: rgba(245, 196, 81, 0.09);
+        }
+
+        .log-item.approved {
+            border-color: rgba(56, 217, 169, 0.45);
+            background: rgba(56, 217, 169, 0.1);
+        }
+
+        .log-item.divider {
+            text-align: center;
+            font-size: 0.82rem;
+            font-weight: 800;
+            color: var(--dosukoi-gold);
+            border-style: dashed;
+        }
+
+        .log-content {
+            display: flex;
+            align-items: baseline;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .log-word {
+            font-size: 1.12rem;
+            font-weight: 900;
+            color: #ffffff;
+        }
+
+        .log-player {
+            font-size: 0.78rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .log-status {
+            margin-left: auto;
+            font-size: 0.72rem;
+            font-weight: 800;
+            color: rgba(255, 255, 255, 0.8);
+            font-variant-numeric: tabular-nums;
+        }
+
+        .vote-actions {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 8px;
+        }
+
+        .vote-btn {
+            min-height: 44px;
+            border-radius: 13px;
+            font-size: 0.86rem;
+            font-weight: 800;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+        }
+
+        .vote-btn.approve {
+            background: rgba(56, 217, 169, 0.24);
+            border-color: rgba(56, 217, 169, 0.56);
+            color: #c3fae8;
+        }
+
+        .vote-btn.reject {
+            background: rgba(255, 107, 122, 0.22);
+            border-color: rgba(255, 107, 122, 0.52);
+            color: #ffd8dc;
+        }
+
+        .voted-mark {
+            align-self: flex-end;
+            font-size: 0.72rem;
+            font-weight: 700;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        /* 勝敗カットインバナー */
+        .round-result-cutin {
+            position: fixed;
+            inset: 0;
+            z-index: 45;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            pointer-events: none;
+            padding: 20px;
+            perspective: 900px;
+        }
+
+        .round-result-cutin.is-showing {
+            display: flex;
+        }
+
+        .round-result-card {
+            padding: 22px 30px;
+            border-radius: 26px;
+            background: linear-gradient(135deg, rgba(24, 18, 36, 0.94), rgba(52, 20, 32, 0.94));
+            border: 1.5px solid rgba(245, 196, 81, 0.65);
+            box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62);
+            text-align: center;
+            animation: dosukoiResultZoom 0.52s cubic-bezier(0.22, 1.35, 0.36, 1) both;
+        }
+
+        .round-result-kicker {
+            display: block;
+            font-size: 0.7rem;
+            font-weight: 800;
+            letter-spacing: 0.26em;
+            color: var(--dosukoi-gold);
+        }
+
+        .round-result-card strong {
+            display: block;
+            margin-top: 8px;
+            font-size: clamp(1.3rem, 5.5vw, 1.85rem);
+            color: #ffffff;
+        }
+
+        /* =========================================================
+           5. 右下プロフィールショートカット・シート・アラート／トースト
+           ========================================================= */
+        .profile-shortcut-wrap {
+            position: fixed;
+            right: 16px;
+            bottom: calc(16px + env(safe-area-inset-bottom));
+            z-index: 30;
+            transition: opacity 0.24s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        body[data-dosukoi-screen="dosukoiWaitingScreen"] .profile-shortcut-wrap,
+        body[data-dosukoi-screen="dosukoiGameScreen"] .profile-shortcut-wrap {
+            opacity: 0;
+            pointer-events: none;
+            transform: translateY(16px) scale(0.92);
+        }
+
+        .profile-shortcut-btn {
+            height: 52px;
+            padding: 0 14px;
+            border-radius: 20px;
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            box-shadow: 0 14px 28px rgba(0, 0, 0, 0.36);
+        }
+
+        .svg-animated-profile {
+            width: 22px;
+            height: 22px;
+            stroke: #ffffff;
+            fill: none;
+            stroke-width: 1.8;
+            stroke-linecap: round;
+        }
+
+        .profile-shortcut-label {
+            font-size: 0.78rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
+        }
+
+        .quick-profile-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 90;
+            background: rgba(5, 7, 16, 0.68);
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.32s ease;
+        }
+
+        .quick-profile-overlay.active {
+            opacity: 1;
+            pointer-events: auto;
+        }
+
+        .quick-profile-panel {
+            position: fixed;
+            left: 50%;
+            bottom: calc(12px + env(safe-area-inset-bottom));
+            z-index: 95;
+            width: min(calc(100vw - 24px), 440px);
+            max-height: 600px;
+            overflow-y: auto;
+            padding: 22px 20px;
+            border-radius: 28px;
+            box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+            transform: translate3d(-50%, calc(100% + 40px), 0) scale(0.96);
+            opacity: 0;
+            visibility: hidden;
+            transition: transform 0.44s cubic-bezier(0.22, 1.2, 0.36, 1),
+                        opacity 0.28s ease,
+                        visibility 0s linear 0.44s;
+        }
+
+        .quick-profile-panel.active {
+            transform: translate3d(-50%, 0, 0) scale(1);
+            opacity: 1;
+            visibility: visible;
+            transition: transform 0.48s cubic-bezier(0.22, 1.2, 0.36, 1),
+                        opacity 0.28s ease,
+                        visibility 0s linear 0s;
+        }
+
+        .panel-header {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 16px;
+        }
+
+        .panel-eyebrow {
+            display: block;
+            font-size: 0.62rem;
+            font-weight: 800;
+            letter-spacing: 0.22em;
+            color: var(--dosukoi-gold);
+        }
+
+        .panel-header h3 {
+            margin-top: 4px;
+            font-size: 1.35rem;
+            font-weight: 800;
+        }
+
+        .profile-panel-description {
+            margin-top: 4px;
+            font-size: 0.8rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .icon-close {
+            width: 38px;
+            height: 38px;
+            display: grid;
+            place-items: center;
+            border-radius: 12px;
+            background: rgba(255, 255, 255, 0.09);
+            border: 1px solid rgba(255, 255, 255, 0.18);
+        }
+
+        .profile-preview {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 14px;
+            border-radius: 18px;
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            margin-bottom: 18px;
+        }
+
+        .profile-preview-icon {
+            width: 44px;
+            height: 44px;
+            display: grid;
+            place-items: center;
+            border-radius: 14px;
+            background: rgba(255, 90, 95, 0.22);
+        }
+
+        .profile-preview-icon svg {
+            width: 24px;
+            height: 24px;
+            stroke: #fff;
+            fill: none;
+            stroke-width: 1.8;
+        }
+
+        .profile-preview strong {
+            display: block;
+            font-size: 0.98rem;
+        }
+
+        .profile-preview span {
+            display: block;
+            font-size: 0.72rem;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .panel-content {
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        .input-group-neon {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .input-group-neon label {
+            font-size: 0.74rem;
+            font-weight: 700;
+            color: var(--dosukoi-ink-muted);
+        }
+
+        .input-glow-wrapper input {
+            width: 100%;
+            min-height: 48px;
+            padding: 12px 14px;
+            border-radius: 15px;
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            background: rgba(10, 12, 24, 0.72);
+            color: #ffffff;
+            font-size: 1rem;
+            outline: none;
+        }
+
+        .glass-btn-neon {
+            width: 100%;
+            min-height: 50px;
+            padding: 0 18px;
+            border-radius: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 0.94rem;
+            font-weight: 800;
+            color: #ffffff;
+        }
+
+        .hint-text {
+            font-size: 0.72rem;
+            color: var(--dosukoi-ink-muted);
+            text-align: center;
+        }
+
+        /* カスタム Glass アラート＆確認モーダル */
+        .custom-alert-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 120;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            background: rgba(5, 7, 16, 0.72);
+        }
+
+        .custom-alert-box {
+            width: min(100%, 360px);
+            padding: 22px 20px;
+            border-radius: 24px;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.56);
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            animation: dosukoiPhase3DEnter 0.28s cubic-bezier(0.22, 1.3, 0.36, 1) both;
+        }
+
+        .custom-alert-box h3 {
+            font-size: 1.08rem;
+            font-weight: 800;
+        }
+
+        .custom-alert-box p {
+            font-size: 0.88rem;
+            color: var(--dosukoi-ink-muted);
+            line-height: 1.5;
+        }
+
+        .custom-alert-actions {
+            display: flex;
+            gap: 10px;
+            margin-top: 6px;
+        }
+
+        .custom-alert-actions button {
+            flex: 1;
+            min-height: 44px;
+            border-radius: 14px;
+            font-weight: 800;
+            font-size: 0.88rem;
+        }
+
+        .alert-btn-cancel {
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.22);
+        }
+
+        /* 軽量ガラス・トースト通知 */
+        .dosukoi-toast {
+            position: fixed;
+            left: 50%;
+            top: calc(16px + env(safe-area-inset-top));
+            z-index: 130;
+            padding: 10px 16px;
+            border-radius: 999px;
+            background: rgba(18, 22, 42, 0.9);
+            border: 1px solid rgba(255, 255, 255, 0.26);
+            color: #ffffff;
+            font-size: 0.82rem;
+            font-weight: 700;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+            transform: translate3d(-50%, -24px, 0);
+            opacity: 0;
+            pointer-events: none;
+            transition: transform 280ms cubic-bezier(0.22, 1.3, 0.36, 1), opacity 220ms ease;
+        }
+
+        .dosukoi-toast.is-visible {
+            transform: translate3d(-50%, 0, 0);
+            opacity: 1;
+        }
+
+        /* =========================================================
+           アニメーション定義（GPU Transform / Opacity）
+           ========================================================= */
+        @keyframes dosukoiCardCenterIn {
+            from { opacity: 0; transform: translate3d(-50%, 44px, -70px) scale(0.82); }
+            to { opacity: 0.98; transform: translate3d(-50%, 0, 36px) rotateX(var(--tilt-rx)) rotateY(var(--tilt-ry)); }
+        }
+
+        @keyframes dosukoiCardLeftIn {
+            from { opacity: 0; transform: translate3d(-18px, 44px, -90px) rotateY(28deg) rotateZ(-5deg) scale(0.78); }
+            to { opacity: 0.9; transform: translate3d(0, 0, -18px) rotateY(calc(16deg + var(--tilt-ry))) rotateX(var(--tilt-rx)) rotateZ(-5deg) scale(0.92); }
+        }
+
+        @keyframes dosukoiCardRightIn {
+            from { opacity: 0; transform: translate3d(18px, 44px, -90px) rotateY(-28deg) rotateZ(5deg) scale(0.78); }
+            to { opacity: 0.9; transform: translate3d(0, 0, -18px) rotateY(calc(-16deg + var(--tilt-ry))) rotateX(var(--tilt-rx)) rotateZ(5deg) scale(0.92); }
+        }
+
+        @keyframes dosukoiRiseIn {
+            from { opacity: 0; transform: translate3d(0, 18px, 0) scale(0.97); }
+            to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+        }
+
+        @keyframes dosukoiThroneFloat {
+            from { transform: translateZ(-20px) translateY(0) scale(var(--throne-depth, 0.9)); }
+            to { transform: translateZ(-20px) translateY(-6px) scale(var(--throne-depth, 0.9)); }
+        }
+
+        @keyframes dosukoiSeatFloat {
+            from { transform: translateY(3px); }
+            to { transform: translateY(-4px); }
+        }
+
+        @keyframes dosukoiPulse {
+            50% { opacity: 0.35; transform: scale(0.75); }
+        }
+
+        @keyframes dosukoiFlipReveal {
+            from { opacity: 0; transform: rotateX(-56deg) translateY(8px); }
+            to { opacity: 1; transform: rotateX(0deg) translateY(0); }
+        }
+
+        @keyframes dosukoiCardFlip3D {
+            0% { opacity: 0; transform: rotateY(-88deg) scale(0.9); }
+            65% { opacity: 1; transform: rotateY(8deg) scale(1.03); }
+            100% { opacity: 1; transform: rotateY(0deg) scale(1); }
+        }
+
+        @keyframes dosukoiPhase3DEnter {
+            from { opacity: 0; transform: translate3d(0, 16px, -40px) scale(0.96); }
+            to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+        }
+
+        @keyframes dosukoiLogoPulse {
+            from { transform: translate3d(0, 0, 0) scale(1); }
+            to { transform: translate3d(0, -3px, 0) scale(1.03); }
+        }
+
+        @keyframes dosukoiChipIn {
+            from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.96); }
+            to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+        }
+
+        @keyframes dosukoiResultZoom {
+            from { opacity: 0; transform: scale(0.72) translateZ(-90px); }
+            to { opacity: 1; transform: scale(1) translateZ(0); }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            *,
+            *::before,
+            *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
+    </style>
+
+    <!-- プロファイル管理システム（互換維持） -->
+    <script>
+        class ProfileManager {
+            constructor() {
+                this.STORAGE_KEY = 'calper_user_profile';
+            }
+            getProfile() {
+                try {
+                    const profileData = localStorage.getItem(this.STORAGE_KEY);
+                    if (!profileData) return null;
+                    return JSON.parse(profileData);
+                } catch (error) {
+                    console.error('プロファイル読み込みエラー:', error);
+                    return null;
+                }
+            }
+            saveProfile(profile) {
+                try {
+                    const now = new Date().toISOString();
+                    const existingProfile = this.getProfile();
+                    const profileData = {
+                        nickname: profile.nickname || '',
+                        emoji: profile.emoji || '😊',
+                        peerId: profile.peerId || this.generatePeerId(),
+                        createdAt: existingProfile?.createdAt || now,
+                        updatedAt: now
+                    };
+                    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(profileData));
+                    return true;
+                } catch (error) {
+                    console.error('プロファイル保存エラー:', error);
+                    return false;
+                }
+            }
+            deleteProfile() {
+                try {
+                    localStorage.removeItem(this.STORAGE_KEY);
+                    return true;
+                } catch (error) {
+                    return false;
+                }
+            }
+            hasProfile() {
+                const profile = this.getProfile();
+                return profile !== null && profile.nickname && profile.nickname.trim() !== '';
+            }
+            generatePeerId() {
+                const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+                let peerId = '';
+                for (let i = 0; i < 16; i++) {
+                    peerId += chars.charAt(Math.floor(Math.random() * chars.length));
+                }
+                return peerId;
+            }
+            updateNickname(nickname) {
+                const profile = this.getProfile();
+                if (!profile) return false;
+                profile.nickname = nickname;
+                return this.saveProfile(profile);
+            }
+            updateEmoji(emoji) {
+                const profile = this.getProfile();
+                if (!profile) return false;
+                profile.emoji = emoji;
+                return this.saveProfile(profile);
+            }
+        }
+        if (typeof window !== 'undefined') {
+            window.profileManager = new ProfileManager();
+        }
+    </script>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.6.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.6.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.6.1/firebase-database-compat.js"></script>
+</head>
+
+<body class="glass-theme" data-dosukoi-screen="dosukoiMenuScreen">
+    <div class="background" id="bg"></div>
+
+    <div class="dosukoi-container">
+        <canvas id="dosukoi3DCanvas" class="dosukoi-3d-canvas" aria-hidden="true"></canvas>
+        <!-- SCREEN: MENU (イントロ＋ルーム選択) -->
+        <div id="dosukoiMenuScreen" class="screen-section active">
+            <!-- イントロステージ -->
+            <div id="dosukoiIntroScreen" class="dosukoi-intro-screen">
+                <div class="dosukoi-intro-stage" id="dosukoiIntroStage">
+                    <div class="dosukoi-cards-cluster">
+                        <div class="dosukoi-avatar-card dosukoi-avatar-card-center">
+                            <span class="dosukoi-avatar" aria-label="中央の力士紋章">
+                                <svg viewBox="0 0 24 24">
+                                    <path d="M12 3l6 4v5c0 4.5-2.6 7.8-6 9-3.4-1.2-6-4.5-6-9V7l6-4z"/>
+                                    <circle cx="12" cy="11" r="2.6"/>
+                                </svg>
+                            </span>
+                            <span class="dosukoi-card-rank">YOKOZUNA</span>
+                        </div>
+                        <div class="dosukoi-avatar-card dosukoi-avatar-card-left">
+                            <span class="dosukoi-avatar" aria-label="左の行司紋章">
+                                <svg viewBox="0 0 24 24">
+                                    <path d="M4 13a8 8 0 0 1 16 0H4z"/>
+                                    <path d="M12 13v7"/>
+                                </svg>
+                            </span>
+                            <span class="dosukoi-card-rank">OZEKI</span>
+                        </div>
+                        <div class="dosukoi-avatar-card dosukoi-avatar-card-right">
+                            <span class="dosukoi-avatar" aria-label="右の土俵紋章">
+                                <svg viewBox="0 0 24 24">
+                                    <circle cx="12" cy="12" r="7.5"/>
+                                    <circle cx="12" cy="12" r="3.2"/>
+                                </svg>
+                            </span>
+                            <span class="dosukoi-card-rank">SEKIWAKE</span>
+                        </div>
+                    </div>
+                    <h1 class="dosukoi-intro-title">DOSUKOI</h1>
+                    <p class="dosukoi-intro-subtitle">言葉とリズムの格闘技</p>
+                    <button id="dosukoiPlayBtn" class="dosukoi-play-button dosukoi-pressable" type="button">遊ぶ</button>
+                </div>
+            </div>
+
+            <!-- ルーム選択ステージ -->
+            <div id="dosukoiRoomScreen" class="dosukoi-room-screen">
+                <div class="dosukoi-thrones" aria-hidden="true">
+                    <span class="dosukoi-throne throne-left"><span class="dosukoi-throne-icon">👤</span></span>
+                    <span class="dosukoi-throne throne-center"><span class="dosukoi-throne-icon">👤</span></span>
+                    <span class="dosukoi-throne throne-right"><span class="dosukoi-throne-icon">👤</span></span>
+                </div>
+
+                <div class="hero-section">
+                    <h1 class="hero-title">DOSUKOI</h1>
+                    <p class="hero-subtitle">言葉とリズムの格闘技</p>
+                </div>
+
+                <button id="roomPlayerPill" class="room-player-pill dosukoi-pressable" type="button">
+                    <span class="pill-dot"></span>
+                    <span id="roomPlayerNameLabel">ゲスト（タップして名前設定）</span>
+                </button>
+
+                <p class="room-choice-hint">土俵を作るか、6桁コードで参加しよう</p>
+
+                <div class="menu-cards-container">
+                    <div class="glass-card dosukoi-pressable" id="createRoomBtn" role="button" tabindex="0">
+                        <div class="card-content">
+                            <span class="card-kicker">HOST ARENA</span>
+                            <h2>Create Room</h2>
+                            <p>新しい土俵を立てて仲間を招待する</p>
+                            <span class="create-card-cta">部屋を作る →</span>
+                        </div>
+                    </div>
+
+                    <div class="glass-card" id="joinRoomPanel">
+                        <div class="card-content">
+                            <span class="card-kicker">JOIN ARENA</span>
+                            <h2>Join Room</h2>
+                            <p>共有された 6 桁のコードで土俵へ上がる</p>
+                            <div class="input-group">
+                                <div class="room-code-input-wrap">
+                                    <input type="text" id="roomCodeInput" class="glass-input-lg" placeholder="1A2B3C"
+                                        maxlength="6" inputmode="text" autocomplete="off" autocapitalize="characters" aria-label="ルームID">
+                                    <button id="pasteRoomCodeBtn" class="input-icon-button dosukoi-pressable" type="button"
+                                        aria-label="クリップボードからルームIDを貼り付ける" title="貼り付け">
+                                        <svg viewBox="0 0 24 24">
+                                            <rect x="8" y="4" width="8" height="4" rx="1.5"/>
+                                            <path d="M8 6H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-2"/>
+                                        </svg>
+                                    </button>
+                                </div>
+                                <button id="joinRoomBtn" class="glass-btn-primary dosukoi-pressable" type="button">参加</button>
+                            </div>
+                            <p id="pasteRoomCodeStatus" class="field-assist" aria-live="polite"></p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- SCREEN: WAITING -->
+        <div id="dosukoiWaitingScreen" class="screen-section hidden">
+            <div id="waitingFighterOrbit" class="fighter-orbit" aria-hidden="true"></div>
+            <div class="waiting-shell">
+                <header class="waiting-command-row">
+                    <div>
+                        <span class="waiting-overline">PRE-MATCH LOBBY</span>
+                        <h1>対戦待機場</h1>
+                    </div>
+                    <div class="sync-badge"><span class="sync-dot"></span>ONLINE</div>
+                </header>
+
+                <section class="lobby-card room-code-card">
+                    <div class="lobby-card-heading">
+                        <div>
+                            <span class="card-header-sm">INVITE CODE</span>
+                            <p>このコードを相手へ共有してください</p>
+                        </div>
+                        <button class="copy-icon-btn dosukoi-pressable" id="copyCodeBtn" type="button">コピー</button>
+                    </div>
+                    <div class="neon-id-display">
+                        <span id="roomCodeDisplay" class="neon-value">------</span>
+                    </div>
+                </section>
+
+                <section class="lobby-card members-card">
+                    <div class="card-header-flex">
+                        <div>
+                            <span class="card-header-sm">FIGHTERS</span>
+                            <h2>参加メンバー</h2>
+                        </div>
+                        <span id="memberCount" class="member-count-badge">1 / 10</span>
+                    </div>
+                    <div class="members-list-container" id="waitingMemberList"></div>
+                </section>
+
+                <div class="neon-actions">
+                    <button class="neon-btn-outline dosukoi-pressable" id="dosukoiWaitingBackBtn" type="button">退出する</button>
+                    <button class="neon-btn-primary dosukoi-pressable hidden" id="startGameBtn" type="button">BATTLE START</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- SCREEN: GAME -->
+        <div id="dosukoiGameScreen" class="screen-section hidden">
+            <div id="fighterOrbit" class="fighter-orbit" aria-hidden="true"></div>
+            <div class="game-shell">
+                <div id="turnInfo" hidden></div>
+                <div id="gameRoomCode" hidden></div>
+
+                <header class="game-hud">
+                    <button id="hudRoomChip" class="hud-room-chip dosukoi-pressable" type="button" title="招待コードをコピー">
+                        ROOM <span id="hudRoomCodeText">------</span>
+                    </button>
+                    <div class="phase-stepper" aria-label="進行フェーズ">
+                        <span id="stepDosukoi" class="phase-step is-active">1.どすこい</span>
+                        <span id="stepNumber" class="phase-step">2.数字</span>
+                        <span id="stepWord" class="phase-step">3.言葉</span>
+                    </div>
+                    <button id="leaveGameBtn" class="game-exit-btn dosukoi-pressable" type="button">退出</button>
+                </header>
+
+                <!-- 参加メンバー状態ストリップ -->
+                <div id="gamePlayersList" class="game-players-strip" aria-label="対戦参加者"></div>
+
+                <!-- 可視ステータスパネル -->
+                <div class="game-status-panel">
+                    <div id="gameStatus" class="game-status-text" role="status" aria-live="polite">待機中...</div>
+                </div>
+
+                <!-- メイン操作アリーナ -->
+                <main class="game-arena">
+                    <!-- Phase 1: どすこい -->
+                    <div id="phaseDosukoi" class="phase-wrapper active">
+                        <div class="dosukoi-logo-anim">どすこい！</div>
+                        <p class="phase-support" id="dosukoiSupportText">最初のひらがなを 1 文字選んで叫ぼう</p>
+
+                        <div id="dosukoiControls" class="dosukoi-controls">
+                            <div class="input-action-row">
+                                <input type="text" id="dosukoiInput" class="glass-input-giant" maxlength="1" placeholder="あ"
+                                    inputmode="text" autocomplete="off" aria-label="最初のひらがな">
+                                <button id="dosukoiBtn" class="glass-btn-action dosukoi-pressable" type="button">叫ぶ</button>
+                            </div>
+                            <!-- スマホ1タップ入力用 五十音クイックボード -->
+                            <div class="kana-palette-wrap" id="kanaPalette">
+                                <div class="kana-tabs">
+                                    <button type="button" class="kana-tab-btn is-active" data-kana-tab="seion">清音（あ〜わ）</button>
+                                    <button type="button" class="kana-tab-btn" data-kana-tab="dakuon">濁音・半濁音</button>
+                                </div>
+                                <div class="kana-grid" id="kanaGrid"></div>
+                            </div>
+                        </div>
+
+                        <div id="dosukoiWaitingTurnCard" class="dosukoi-wait-card hidden">
+                            親プレイヤーが一文字を選んでいます…
+                        </div>
+                    </div>
+
+                    <!-- Phase 2: 数字選択 -->
+                    <div id="phaseNumber" class="phase-wrapper hidden">
+                        <h2 class="phase-heading">数字を選択</h2>
+                        <p class="phase-support">全員が選んだ数字の合計が「言葉の文字数」になります</p>
+                        <div class="number-grid-container" id="numberGrid"></div>
+                    </div>
+
+                    <!-- Phase 3: 単語入力 -->
+                    <div id="phaseWord" class="phase-wrapper hidden">
+                        <div class="word-conditions">
+                            <div class="condition-item" id="condCharCard">
+                                <span class="label">頭文字</span>
+                                <span class="value huge" id="reqChar">?</span>
+                            </div>
+                            <div class="condition-item" id="condCountCard">
+                                <span class="label">文字数</span>
+                                <span class="value huge" id="reqCount">?</span>
+                            </div>
+                        </div>
+
+                        <div id="wordInputArea" style="width: 100%; display: flex; flex-direction: column; gap: 10px;">
+                            <div class="word-progress-bar">
+                                <span id="wordHeadBadge" class="word-check-badge">頭文字待ち</span>
+                                <span id="wordLengthMeter">0 / 0 文字</span>
+                            </div>
+                            <div class="input-action-row word-action-row">
+                                <input type="text" id="wordInput" class="glass-input-lg" placeholder="条件に合う言葉を入力..."
+                                    autocomplete="off" aria-label="回答単語">
+                                <button id="wordSubmitBtn" class="glass-btn-action dosukoi-pressable" type="button">提出</button>
+                            </div>
+                        </div>
+
+                        <div id="wordWonBanner" class="word-won-banner hidden">
+                            勝ち抜け確定！ 他の人の単語を判定しよう
+                        </div>
+                    </div>
+                </main>
+
+                <!-- 対戦履歴 & 承認投票 -->
+                <section class="game-sidebar">
+                    <div class="history-heading">
+                        <div>
+                            <span>WORD LOG &amp; VOTE</span>
+                            <h3>対戦履歴・判定</h3>
+                        </div>
+                        <span class="history-live-mark">LIVE</span>
+                    </div>
+                    <div id="gameLog" class="history-scroll">
+                        <div class="history-empty">言葉が提出されると、ここに判定カードが届きます。</div>
+                    </div>
+                </section>
+            </div>
+        </div>
+
+        <!-- プロフィールショートカット（メニュー画面右下） -->
+        <div class="profile-shortcut-wrap">
+            <button class="glass-icon-btn profile-shortcut-btn dosukoi-pressable" id="profileShortcutBtn" type="button"
+                title="プロフィール設定へ" aria-label="プロフィール設定を開く">
+                <svg viewBox="0 0 24 24" class="svg-animated-profile">
+                    <circle cx="12" cy="8" r="4"></circle>
+                    <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"></path>
+                </svg>
+                <span class="profile-shortcut-label">Profile</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- 勝敗カットイン演出 -->
+    <div id="roundResultCutin" class="round-result-cutin" aria-live="assertive">
+        <div class="round-result-card">
+            <span class="round-result-kicker">ROUND RESULT</span>
+            <strong id="roundResultLabel">勝負あり！</strong>
+        </div>
+    </div>
+
+    <!-- トースト通知 -->
+    <div id="dosukoiToast" class="dosukoi-toast" role="status" aria-live="polite"></div>
+
+    <!-- カスタム確認／お知らせモーダル -->
+    <div id="customAlertOverlay" class="custom-alert-overlay">
+        <div class="custom-alert-box glass-panel">
+            <h3 id="customAlertTitle">お知らせ</h3>
+            <p id="customAlertMessage">メッセージ</p>
+            <div class="custom-alert-actions">
+                <button id="customAlertCancelBtn" class="alert-btn-cancel dosukoi-pressable hidden" type="button">キャンセル</button>
+                <button id="customAlertOkBtn" class="glass-btn-primary dosukoi-pressable" type="button">OK</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- クイックプロフィールシート -->
+    <div id="quickProfileOverlay" class="quick-profile-overlay"></div>
+    <div id="quickProfilePanel" class="quick-profile-panel" role="dialog" aria-modal="true"
+        aria-labelledby="profilePanelTitle" aria-hidden="true">
+        <div class="panel-header">
+            <div>
+                <span class="panel-eyebrow">PLAYER PROFILE</span>
+                <h3 id="profilePanelTitle">プロフィール設定</h3>
+                <p class="profile-panel-description">対戦相手に表示される名前を設定します。</p>
+            </div>
+            <button id="closeQuickProfile" class="icon-close dosukoi-pressable" type="button" aria-label="プロフィール設定を閉じる">
+                <svg viewBox="0 0 24 24" width="20" height="20">
+                    <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+            </button>
+        </div>
+        <div class="profile-preview">
+            <div class="profile-preview-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                    <circle cx="12" cy="8" r="3.5"></circle>
+                    <path d="M5 20c0-3.6 3.1-6 7-6s7 2.4 7 6"></path>
+                </svg>
+            </div>
+            <div>
+                <strong id="profilePreviewName">ゲスト</strong>
+                <span>参加者として表示されます</span>
+            </div>
+        </div>
+        <div class="panel-content">
+            <div class="input-group-neon">
+                <label for="nicknameInput">表示名（15文字以内）</label>
+                <div class="input-glow-wrapper">
+                    <input type="text" id="nicknameInput" maxlength="15" placeholder="ニックネームを入力">
+                </div>
+            </div>
+            <button id="saveQuickProfileBtn" class="glass-btn-neon dosukoi-pressable" type="button">
+                <span>保存して閉じる</span>
+                <span aria-hidden="true">→</span>
+            </button>
+            <p class="hint-text">あとからいつでも変更できます</p>
+        </div>
+    </div>
+
+    <!-- 3D 空間舞台エンジン & UI ユーティリティ -->
+    <script>
+        (function () {
+            let alertToastTimer = null;
+            window.showDosukoiToast = function (text) {
+                const el = document.getElementById('dosukoiToast');
+                if (!el) return;
+                el.textContent = text;
+                el.classList.add('is-visible');
+                if (alertToastTimer) clearTimeout(alertToastTimer);
+                alertToastTimer = setTimeout(() => el.classList.remove('is-visible'), 2200);
+            };
+
+            function showCustomAlert(message, title = 'お知らせ') {
+                const overlay = document.getElementById('customAlertOverlay');
+                const titleEl = document.getElementById('customAlertTitle');
+                const msgEl = document.getElementById('customAlertMessage');
+                const btn = document.getElementById('customAlertOkBtn');
+                const cancelBtn = document.getElementById('customAlertCancelBtn');
+                if (!overlay) return;
+                if (titleEl) titleEl.textContent = title;
+                if (msgEl) msgEl.textContent = message;
+                if (cancelBtn) cancelBtn.classList.add('hidden');
+                overlay.style.display = 'flex';
+                btn.onclick = () => { overlay.style.display = 'none'; };
+            }
+
+            window.showCustomConfirm = function (message, title = '確認') {
+                return new Promise((resolve) => {
+                    const overlay = document.getElementById('customAlertOverlay');
+                    const titleEl = document.getElementById('customAlertTitle');
+                    const msgEl = document.getElementById('customAlertMessage');
+                    const btn = document.getElementById('customAlertOkBtn');
+                    const cancelBtn = document.getElementById('customAlertCancelBtn');
+                    if (!overlay || !cancelBtn) {
+                        resolve(true);
+                        return;
+                    }
+                    if (titleEl) titleEl.textContent = title;
+                    if (msgEl) msgEl.textContent = message;
+                    cancelBtn.classList.remove('hidden');
+                    overlay.style.display = 'flex';
+                    btn.onclick = () => {
+                        overlay.style.display = 'none';
+                        cancelBtn.classList.add('hidden');
+                        resolve(true);
+                    };
+                    cancelBtn.onclick = () => {
+                        overlay.style.display = 'none';
+                        cancelBtn.classList.add('hidden');
+                        resolve(false);
+                    };
+                });
+            };
+
+            window.showCustomAlert = showCustomAlert;
+            window.showAlert = showCustomAlert;
+
+            // 60/120fps 3D 透視投影土俵ステージ Canvas
+            const canvas = document.getElementById('dosukoi3DCanvas');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+
+            const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            let width = 1;
+            let height = 1;
+            let dpr = 1;
+
+            function resizeCanvas() {
+                dpr = Math.min(window.devicePixelRatio || 1, 2);
+                width = Math.max(window.innerWidth, 1);
+                height = Math.max(window.innerHeight, 1);
+                canvas.width = Math.round(width * dpr);
+                canvas.height = Math.round(height * dpr);
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            }
+            resizeCanvas();
+            window.addEventListener('resize', resizeCanvas, { passive: true });
+
+            // 3D 粒子・衝撃波ステート
+            const particles = Array.from({ length: 42 }, (_, i) => ({
+                x: (Math.random() - 0.5) * 4.2,
+                y: (Math.random() - 0.5) * 3.0,
+                z: Math.random() * 4.0 + 0.6,
+                speed: 0.25 + Math.random() * 0.45,
+                size: 1.3 + (i % 3) * 0.8,
+                gold: i % 3 === 0,
+            }));
+            const waves = [];
+            const bursts = [];
+
+            const cameraState = {
+                yaw: 0,
+                targetYaw: 0,
+                pitch: 0.46,
+                targetPitch: 0.46,
+                zoom: 1.0,
+                targetZoom: 1.0,
+                shake: 0,
+                spin: 0,
+                ringEnergy: 0,
+            };
+
+            window.dosukoi3DStage = {
+                setMode(mode) {
+                    if (mode === 'intro') { cameraState.targetPitch = 0.42; cameraState.targetZoom = 1.0; }
+                    else if (mode === 'room') { cameraState.targetPitch = 0.52; cameraState.targetZoom = 0.94; }
+                    else if (mode === 'waiting') { cameraState.targetPitch = 0.62; cameraState.targetZoom = 1.08; }
+                    else if (mode === 'game') { cameraState.targetPitch = 0.58; cameraState.targetZoom = 1.14; }
+                },
+                pulse(kind) {
+                    cameraState.ringEnergy = 1;
+                    if (kind === 'dosukoi') {
+                        cameraState.shake = 10;
+                        waves.push({ r: 0.15, alpha: 0.95, color: '#ff5a5f', speed: 2.3 });
+                        waves.push({ r: 0.05, alpha: 0.75, color: '#f5c451', speed: 1.6 });
+                        spawnBurst('#ff7b54', 28);
+                    } else if (kind === 'number') {
+                        waves.push({ r: 0.2, alpha: 0.65, color: '#7dd8ff', speed: 1.8 });
+                        spawnBurst('#7dd8ff', 12);
+                    } else if (kind === 'word_ok') {
+                        cameraState.shake = 6;
+                        waves.push({ r: 0.12, alpha: 0.9, color: '#38d9a9', speed: 2.0 });
+                        spawnBurst('#f5c451', 26);
+                    } else if (kind === 'round_end') {
+                        cameraState.shake = 14;
+                        waves.push({ r: 0.1, alpha: 1.0, color: '#f5c451', speed: 2.6 });
+                        spawnBurst('#ff5a5f', 36);
+                    }
+                },
+                nudgeCamera(dxNorm, dyNorm) {
+                    cameraState.targetYaw = Math.max(-0.28, Math.min(0.28, dxNorm * 0.24));
+                    cameraState.targetPitch = 0.5 + Math.max(-0.14, Math.min(0.14, dyNorm * 0.12));
+                },
+                resetCameraNudge() {
+                    cameraState.targetYaw = 0;
+                },
+            };
+
+            function spawnBurst(color, count) {
+                for (let i = 0; i < count; i++) {
+                    const ang = (Math.PI * 2 * i) / count + Math.random() * 0.25;
+                    const spd = 0.7 + Math.random() * 1.6;
+                    bursts.push({
+                        x: 0,
+                        y: 0.1,
+                        z: 2.4,
+                        vx: Math.cos(ang) * spd,
+                        vy: (Math.random() - 0.65) * 1.4,
+                        vz: Math.sin(ang) * spd,
+                        life: 1,
+                        color,
+                    });
+                }
+            }
+
+            // 指／ポインターの動きに 3D 土俵が視差追従する Progressive Motion
+            window.addEventListener('pointermove', (e) => {
+                if (e.buttons === 0 && e.pointerType === 'touch') return;
+                const nx = (e.clientX / width) * 2 - 1;
+                const ny = (e.clientY / height) * 2 - 1;
+                window.dosukoi3DStage.nudgeCamera(nx, ny);
+            }, { passive: true });
+            window.addEventListener('pointerup', () => window.dosukoi3DStage.resetCameraNudge(), { passive: true });
+
+            function project3D(x, y, z, yaw, pitch, zoom) {
+                const cy = Math.cos(yaw), sy = Math.sin(yaw);
+                const x1 = x * cy - z * sy;
+                const z1 = x * sy + z * cy;
+                const cp = Math.cos(pitch), sp = Math.sin(pitch);
+                const y2 = y * cp - z1 * sp;
+                const z2 = y * sp + z1 * cp + 3.2;
+                if (z2 <= 0.25) return null;
+                const f = Math.min(width, height) * 0.78 * zoom;
+                return {
+                    sx: width * 0.5 + (x1 * f) / z2,
+                    sy: height * 0.54 + (y2 * f) / z2,
+                    scale: f / z2,
+                    depth: z2,
+                };
+            }
+
+            let lastTs = performance.now();
+            function tick(now) {
+                const dt = Math.min((now - lastTs) / 1000, 0.05);
+                lastTs = now;
+
+                if (document.body.classList.contains('profile-panel-open')) {
+                    requestAnimationFrame(tick);
+                    return;
+                }
+
+                cameraState.yaw += (cameraState.targetYaw - cameraState.yaw) * Math.min(1, dt * 6);
+                cameraState.pitch += (cameraState.targetPitch - cameraState.pitch) * Math.min(1, dt * 5);
+                cameraState.zoom += (cameraState.targetZoom - cameraState.zoom) * Math.min(1, dt * 5);
+                cameraState.spin += dt * (reduceMotion ? 0 : 0.28);
+                cameraState.shake = Math.max(0, cameraState.shake - dt * 28);
+                cameraState.ringEnergy = Math.max(0, cameraState.ringEnergy - dt * 1.4);
+
+                ctx.clearRect(0, 0, width, height);
+                ctx.save();
+                if (cameraState.shake > 0.2) {
+                    const sx = (Math.random() - 0.5) * cameraState.shake;
+                    const sy = (Math.random() - 0.5) * cameraState.shake;
+                    ctx.translate(sx, sy);
+                }
+
+                const yRing = 0.42;
+                // 二重 3D 土俵リング描画
+                const rings = [
+                    { radius: 1.55, segs: 48, color: 'rgba(255, 90, 95, 0.28)', line: 2.1, rot: cameraState.spin },
+                    { radius: 1.18, segs: 40, color: 'rgba(245, 196, 81, 0.24)', line: 1.4, rot: -cameraState.spin * 0.7 },
+                    { radius: 2.05, segs: 8, color: 'rgba(180, 210, 255, 0.12)', line: 1.0, rot: cameraState.spin * 0.25 },
+                ];
+                for (const ring of rings) {
+                    ctx.beginPath();
+                    let started = false;
+                    for (let i = 0; i <= ring.segs; i++) {
+                        const a = (i / ring.segs) * Math.PI * 2 + ring.rot;
+                        const p = project3D(Math.cos(a) * ring.radius, yRing, Math.sin(a) * ring.radius,
+                            cameraState.yaw, cameraState.pitch, cameraState.zoom);
+                        if (!p) continue;
+                        if (!started) { ctx.moveTo(p.sx, p.sy); started = true; }
+                        else ctx.lineTo(p.sx, p.sy);
+                    }
+                    ctx.strokeStyle = ring.color;
+                    ctx.lineWidth = ring.line;
+                    ctx.stroke();
+                }
+
+                // 土俵上の 3D 衝撃波リング
+                for (let i = waves.length - 1; i >= 0; i--) {
+                    const wv = waves[i];
+                    wv.r += dt * wv.speed;
+                    wv.alpha -= dt * 1.15;
+                    if (wv.alpha <= 0) { waves.splice(i, 1); continue; }
+                    ctx.beginPath();
+                    let started = false;
+                    for (let s = 0; s <= 36; s++) {
+                        const a = (s / 36) * Math.PI * 2;
+                        const p = project3D(Math.cos(a) * wv.r * 1.9, yRing, Math.sin(a) * wv.r * 1.9,
+                            cameraState.yaw, cameraState.pitch, cameraState.zoom);
+                        if (!p) continue;
+                        if (!started) { ctx.moveTo(p.sx, p.sy); started = true; }
+                        else ctx.lineTo(p.sx, p.sy);
+                    }
+                    ctx.globalAlpha = Math.max(0, wv.alpha);
+                    ctx.strokeStyle = wv.color;
+                    ctx.lineWidth = 2.4;
+                    ctx.stroke();
+                    ctx.globalAlpha = 1;
+                }
+
+                // 空間微粒子
+                if (!reduceMotion) {
+                    for (const pt of particles) {
+                        pt.z -= dt * pt.speed;
+                        if (pt.z < 0.2) pt.z = 4.4;
+                        const p = project3D(pt.x, pt.y, pt.z - 2.0, cameraState.yaw, cameraState.pitch, cameraState.zoom);
+                        if (!p) continue;
+                        const alpha = Math.max(0, Math.min(0.6, (4.4 - pt.z) * 0.16));
+                        ctx.fillStyle = pt.gold ? `rgba(245, 196, 81, ${alpha})` : `rgba(210, 228, 255, ${alpha * 0.75})`;
+                        ctx.beginPath();
+                        ctx.arc(p.sx, p.sy, Math.max(0.8, pt.size * (p.scale / 220)), 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                }
+
+                // 3D バースト火花
+                for (let i = bursts.length - 1; i >= 0; i--) {
+                    const b = bursts[i];
+                    b.x += b.vx * dt;
+                    b.y += b.vy * dt;
+                    b.vy += 1.6 * dt;
+                    b.z += b.vz * dt;
+                    b.life -= dt * 1.35;
+                    if (b.life <= 0) { bursts.splice(i, 1); continue; }
+                    const p = project3D(b.x, b.y, b.z - 2.4, cameraState.yaw, cameraState.pitch, cameraState.zoom);
+                    if (!p) continue;
+                    ctx.globalAlpha = Math.max(0, b.life);
+                    ctx.fillStyle = b.color;
+                    ctx.beginPath();
+                    ctx.arc(p.sx, p.sy, 3.2 * b.life, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.globalAlpha = 1;
+                }
+
+                ctx.restore();
+                requestAnimationFrame(tick);
+            }
+            requestAnimationFrame(tick);
+        })();
+    </script>
+
+    <!-- 通信クライアント（Firebase / PeerJS 100%互換維持） -->
+    <script>
+        (() => {
+            class FirebaseClient {
+                constructor(config) {
+                    this.config = config;
+                    this.app = null;
+                    this.db = null;
+                    this.roomId = null;
+                    this.peerId = null;
+                    this.isHost = false;
+                    this.listeners = new Map();
+                    this.isConnected = false;
+
+                    const idBytes = new Uint8Array(8);
+                    window.crypto.getRandomValues(idBytes);
+                    this.peerId = 'user_' + Array.from(idBytes, b => b.toString(36)).join('').substring(0, 8);
+                }
+
+                async initialize() {
+                    return new Promise(async (resolve, reject) => {
+                        try {
+                            if (typeof firebase === 'undefined') {
+                                throw new Error('Firebase SDK not loaded. Check internet connection.');
+                            }
+                            if (!firebase.apps.length) {
+                                this.app = firebase.initializeApp(this.config);
+                            } else {
+                                this.app = firebase.app();
+                            }
+                            if (firebase.auth) {
+                                try {
+                                    await firebase.auth().signInAnonymously();
+                                } catch (authErr) {
+                                    console.error("Auth Failed:", authErr);
+                                }
+                            }
+                            this.db = firebase.database();
+                            this.isConnected = true;
+                            resolve(this.peerId);
+                        } catch (e) {
+                            reject(e);
+                        }
+                    });
+                }
+
+                async createRoom(playerName, playerIcon = '👤') {
+                    if (typeof playerName === 'object' && playerName !== null) {
+                        const profile = playerName;
+                        playerName = profile.nickname || profile.name || 'Guest';
+                        playerIcon = profile.emoji || profile.icon || '👤';
+                    }
+                    const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+                    const randBytes = new Uint8Array(6);
+                    window.crypto.getRandomValues(randBytes);
+                    const code = Array.from(randBytes, b => alphabet[b % alphabet.length]).join('');
+                    this.roomId = code;
+                    this.isHost = true;
+
+                    const roomRef = this.db.ref('rooms/' + code);
+                    const initialData = {
+                        hostId: this.peerId,
+                        createdAt: firebase.database.ServerValue.TIMESTAMP,
+                        players: {
+                            [this.peerId]: {
+                                name: playerName,
+                                icon: playerIcon,
+                                peerId: this.peerId,
+                                isHost: true,
+                                status: 'online'
+                            }
+                        },
+                        gameStatus: 'waiting',
+                        gameData: {}
+                    };
+
+                    return new Promise((resolve, reject) => {
+                        const timeout = setTimeout(() => {
+                            reject(new Error('Connection timed out. Check Database URL and Rules.'));
+                        }, 5000);
+                        roomRef.set(initialData).then(() => {
+                            clearTimeout(timeout);
+                            this.setupRoomListeners(code);
+                            setTimeout(() => {
+                                this.emit('room_created', { roomId: code, room: this.transformRoomData(initialData) });
+                                this.emit('player_joined', { room: this.transformRoomData(initialData), player: initialData.players[this.peerId] });
+                            }, 100);
+                            resolve(code);
+                        }).catch(err => {
+                            clearTimeout(timeout);
+                            reject(err);
+                        });
+                    });
+                }
+
+                async joinRoom(roomId, playerName, playerIcon = '👤') {
+                    if (typeof playerName === 'object' && playerName !== null) {
+                        const profile = playerName;
+                        playerName = profile.nickname || profile.name || 'Guest';
+                        playerIcon = profile.emoji || profile.icon || '👤';
+                    }
+                    const roomRef = this.db.ref('rooms/' + roomId);
+                    const snapshot = await new Promise((resolve, reject) => {
+                        const timeout = setTimeout(() => reject(new Error('Connection timed out.')), 5000);
+                        roomRef.once('value').then(s => { clearTimeout(timeout); resolve(s); }).catch(reject);
+                    });
+                    if (!snapshot.exists()) {
+                        throw new Error('Room not found');
+                    }
+                    this.roomId = roomId;
+                    this.isHost = false;
+
+                    const playerRef = this.db.ref(`rooms/${roomId}/players/${this.peerId}`);
+                    await playerRef.set({
+                        name: playerName,
+                        icon: playerIcon,
+                        peerId: this.peerId,
+                        isHost: false,
+                        status: 'online'
+                    });
+
+                    this.setupRoomListeners(roomId);
+                    const roomData = snapshot.val();
+                    this.emit('room_joined', { roomId: roomId, room: this.transformRoomData(roomData) });
+                }
+
+                setupRoomListeners(roomId) {
+                    const roomRef = this.db.ref('rooms/' + roomId);
+                    const playersRef = this.db.ref(`rooms/${roomId}/players`);
+                    playersRef.on('value', (snapshot) => {
+                        const players = snapshot.val();
+                        if (!players) return;
+                        roomRef.child('hostId').once('value').then(hSnap => {
+                            const hostId = hSnap.val();
+                            const roomData = { players: players, hostId: hostId };
+                            const transformed = this.transformRoomData(roomData);
+                            this.emit('player_joined', transformed);
+                        });
+                    });
+
+                    const eventsRef = this.db.ref(`rooms/${roomId}/events`);
+                    const now = Date.now();
+                    eventsRef.orderByChild('timestamp').startAt(now).on('child_added', (snapshot) => {
+                        const event = snapshot.val();
+                        if (event && event.senderId !== this.peerId) {
+                            this.emit(event.type, event.payload);
+                        }
+                    });
+                    roomRef.child('gameStatus').on('value', s => this.emit('game_status_change', s.val()));
+                }
+
+                broadcastEvent(type, payload) {
+                    if (!this.roomId) return;
+                    const eventsRef = this.db.ref(`rooms/${this.roomId}/events`);
+                    eventsRef.push({
+                        type: type,
+                        payload: payload,
+                        senderId: this.peerId,
+                        timestamp: firebase.database.ServerValue.TIMESTAMP
+                    });
+                    this.emit(type, payload);
+                }
+
+                leaveRoom() {
+                    if (this.roomId && this.db) {
+                        this.db.ref(`rooms/${this.roomId}/players/${this.peerId}`).remove();
+                        this.db.ref(`rooms/${this.roomId}`).off();
+                    }
+                    this.roomId = null;
+                }
+
+                startGame() {
+                    if (this.roomId) {
+                        this.db.ref(`rooms/${this.roomId}/players`).once('value', snap => {
+                            const players = snap.val();
+                            const pList = [];
+                            if (players) Object.keys(players).forEach(k => pList.push(players[k]));
+                            this.broadcastEvent('game_started', { players: pList });
+                            this.db.ref(`rooms/${this.roomId}/gameStatus`).set('playing');
+                        });
+                    }
+                }
+
+                send(type, payload) { this.broadcastEvent(type, payload); }
+
+                transformRoomData(firebaseProps) {
+                    const playersArr = [];
+                    if (firebaseProps.players) {
+                        Object.keys(firebaseProps.players).forEach(k => {
+                            playersArr.push(firebaseProps.players[k]);
+                        });
+                    }
+                    return {
+                        players: playersArr,
+                        host: firebaseProps.hostId,
+                        roomId: this.roomId
+                    };
+                }
+
+                on(event, callback) { if (!this.listeners.has(event)) this.listeners.set(event, []); this.listeners.get(event).push(callback); }
+                off(event, callback) { if (!this.listeners.has(event)) return; const l = this.listeners.get(event); const i = l.indexOf(callback); if (i !== -1) l.splice(i, 1); }
+                emit(event, data) { if (this.listeners.has(event)) this.listeners.get(event).forEach(cb => cb(data)); }
+            }
+
+            class P2PClient {
+                constructor() {
+                    this.peer = null;
+                    this.conn = null;
+                    this.connections = [];
+                    this.peerId = null;
+                    this.currentRoomId = null;
+                    this.isHost = false;
+                    this.listeners = new Map();
+                    this.isConnected = false;
+                    this.roomState = { players: [], gameStatus: 'waiting', gameData: {} };
+                }
+                async initialize() {
+                    return new Promise((resolve, reject) => {
+                        try {
+                            this.peer = new Peer({
+                                config: {
+                                    iceServers: [
+                                        { urls: 'stun:stun.l.google.com:19302' },
+                                        { urls: 'stun:stun1.l.google.com:19302' }
+                                    ]
+                                }
+                            });
+                            this.peer.on('open', (id) => { this.peerId = id; this.isConnected = true; resolve(id); });
+                            this.peer.on('connection', c => this.handleIncomingConnection(c));
+                            this.peer.on('error', e => console.error(e));
+                        } catch (e) { reject(e); }
+                    });
+                }
+                handleIncomingConnection(conn) {
+                    conn.on('open', () => {
+                        this.connections.push(conn);
+                        conn.send({ type: 'room_joined', roomId: this.currentRoomId, mockServer: true });
+                    });
+                    conn.on('data', d => this.handleMessageAsHost(d, conn));
+                    conn.on('close', () => {
+                        this.connections = this.connections.filter(c => c !== conn);
+                        this.handlePlayerDisconnect(conn.peer);
+                    });
+                }
+                handleMessageAsHost(data, senderConn) {
+                    if (data.type === 'join_room') {
+                        const newPlayer = { ...data.player, peerId: senderConn.peer, isHost: false };
+                        this.roomState.players.push(newPlayer);
+                        this.broadcast({ type: 'player_joined', room: this.roomState });
+                    } else if (data.type === 'broadcast') {
+                        this.broadcast(data.messageData);
+                    }
+                }
+                handlePlayerDisconnect(peerId) {
+                    const idx = this.roomState.players.findIndex(p => p.peerId === peerId);
+                    if (idx !== -1) {
+                        this.roomState.players.splice(idx, 1);
+                        this.broadcast({ type: 'player_left', room: this.roomState });
+                    }
+                }
+                handleMessageAsGuest(data) {
+                    this.emit(data.type, data);
+                    if (data.type === 'room_joined') this.currentRoomId = data.roomId;
+                }
+                broadcast(data, exclude = null) {
+                    if (!this.isHost) return;
+                    this.connections.forEach(c => { if (c.open && c.peer !== exclude) c.send(data); });
+                    this.emit(data.type, data);
+                }
+                send(type, payload) {
+                    const msg = { type, ...payload };
+                    if (this.isHost) {
+                        if (type === 'broadcast') this.broadcast(payload.messageData);
+                    } else if (this.conn) {
+                        this.conn.send(msg);
+                    }
+                }
+                async createRoom(playerName, playerIcon) {
+                    return new Promise((resolve) => {
+                        const code = Math.random().toString(36).substring(2, 8).toUpperCase();
+                        const deterministicId = 'calper-v1-' + code;
+                        if (this.peer) this.peer.destroy();
+                        this.peer = new Peer(deterministicId, {
+                            config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }
+                        });
+                        this.peer.on('open', id => {
+                            this.peerId = id; this.isHost = true; this.currentRoomId = code;
+                            this.peer.on('connection', c => this.handleIncomingConnection(c));
+                            this.roomState = {
+                                roomId: code,
+                                players: [{ name: playerName, icon: playerIcon, peerId: id, isHost: true }]
+                            };
+                            resolve(code);
+                            setTimeout(() => this.emit('room_created', { roomId: code }), 100);
+                        });
+                    });
+                }
+                async joinRoom(roomId, playerName, playerIcon) {
+                    return new Promise((resolve, reject) => {
+                        const targetId = 'calper-v1-' + roomId;
+                        if (this.peer) { this.peer.destroy(); this.peer = null; }
+                        this.peer = new Peer({ config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] } });
+                        this.peer.on('open', () => {
+                            this.conn = this.peer.connect(targetId, { reliable: true });
+                            this.conn.on('open', () => {
+                                this.isHost = false;
+                                this.conn.send({ type: 'join_room', roomId, player: { name: playerName, icon: playerIcon } });
+                                this.conn.on('data', d => this.handleMessageAsGuest(d));
+                                resolve({ type: 'room_joined' });
+                            });
+                            this.conn.on('error', reject);
+                            setTimeout(() => reject('Timeout'), 10000);
+                        });
+                    });
+                }
+                broadcastEvent(type, payload) { this.send('broadcast', { messageData: { type, payload } }); }
+                leaveRoom() { }
+                startGame() { this.broadcastEvent('game_started', { players: this.roomState.players }); }
+                on(event, callback) { if (!this.listeners.has(event)) this.listeners.set(event, []); this.listeners.get(event).push(callback); }
+                off(event, callback) { if (!this.listeners.has(event)) return; const l = this.listeners.get(event); const i = l.indexOf(callback); if (i !== -1) l.splice(i, 1); }
+                emit(event, data) { if (this.listeners.has(event)) this.listeners.get(event).forEach(cb => cb(data)); }
+            }
+
+            const firebaseConfig = {
+                apiKey: "AIzaSyDOd2nrk_SYnEbbkKcjy7CBtQj9OHTjaEM",
+                authDomain: "dosukoi-d6bed.firebaseapp.com",
+                projectId: "dosukoi-d6bed",
+                storageBucket: "dosukoi-d6bed.firebasestorage.app",
+                messagingSenderId: "194421583475",
+                appId: "1:194421583475:web:d4af1e87af6f307f1c8406",
+                measurementId: "G-VFTB26LVQM",
+                databaseURL: "https://dosukoi-d6bed-default-rtdb.firebaseio.com"
+            };
+
+            try {
+                window.irohClient = new FirebaseClient(firebaseConfig);
+            } catch (e) {
+                console.error("Failed to init Firebase Client", e);
+                window.irohClient = new P2PClient();
+            }
+        })();
+    </script>
+
+    <!-- メインゲームロジック（完全互換＋スマホ操作最適化＋3D演出連動） -->
+    <script>
+        (() => {
+            let roomCode = null;
+            let isHost = false;
+            let playerProfile = null;
+            let client = null;
+            let activeKanaTab = 'seion';
+            let isWordComposing = false;
+            let isDosukoiComposing = false;
+
+            const PROHIBITED_CHARS = new Set(['ぬ', 'を', 'ん', 'っ', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ']);
+            const SEION_CHARS = [
+                'あ', 'い', 'う', 'え', 'お',
+                'か', 'き', 'く', 'け', 'こ',
+                'さ', 'し', 'す', 'せ', 'そ',
+                'た', 'ち', 'つ', 'て', 'と',
+                'な', 'に', 'ぬ', 'ね', 'の',
+                'は', 'ひ', 'ふ', 'へ', 'ほ',
+                'ま', 'み', 'む', 'め', 'も',
+                'や', 'ゆ', 'よ', 'ら', 'り',
+                'る', 'れ', 'ろ', 'わ', 'を'
+            ];
+            const DAKUON_CHARS = [
+                'が', 'ぎ', 'ぐ', 'げ', 'ご',
+                'ざ', 'じ', 'ず', 'ぜ', 'ぞ',
+                'だ', 'ぢ', 'づ', 'で', 'ど',
+                'ば', 'び', 'ぶ', 'べ', 'ぼ',
+                'ぱ', 'ぴ', 'ぷ', 'ぺ', 'ぽ'
+            ];
+
+            const gameState = {
+                phase: 'waiting', // waiting, dosukoi, number, word, result
+                players: [],
+                turnConfig: { char: '', totalNumber: 0 },
+                wordHistory: [],
+                history: [],
+                currentStarterIndex: -1
+            };
+            // Kotlin 側の XP 加算ポーリングがゲームフェーズを検知できるよう公開する。
+            window.gameState = gameState;
+
+            function getElement(id) {
+                return document.getElementById(id);
+            }
+
+            function renderThroneAvatars(players = []) {
+                const visiblePlayers = players.length ? players : (playerProfile ? [playerProfile] : []);
+                document.querySelectorAll('.dosukoi-thrones').forEach(stage => {
+                    stage.querySelectorAll('.dosukoi-throne-icon').forEach((icon, index) => {
+                        const player = visiblePlayers[index];
+                        icon.textContent = player?.emoji || player?.icon || '👤';
+                    });
+                });
+            }
+
+            function renderFighterOrbit(orbitId = 'fighterOrbit') {
+                const orbit = getElement(orbitId);
+                if (!orbit) return;
+                const players = Array.isArray(gameState.players) ? gameState.players.slice(0, 10) : [];
+                if (!players.length) {
+                    orbit.replaceChildren();
+                    return;
+                }
+                const existing = new Map(Array.from(orbit.querySelectorAll('.fighter-seat'))
+                    .map(seat => [seat.dataset.playerId, seat]));
+                const ownIndex = players.findIndex(player => player.peerId === client?.peerId);
+                const startIndex = ownIndex >= 0 ? ownIndex : 0;
+                const seatWidth = players.length <= 4 ? 76 : players.length <= 6 ? 66 : 56;
+                players.forEach((_, visualIndex) => {
+                    const playerIndex = (startIndex + visualIndex) % players.length;
+                    const player = players[playerIndex];
+                    const angle = visualIndex * Math.PI * 2 / players.length;
+                    const worldX = Math.sin(angle);
+                    const distance = 1 - Math.cos(angle);
+                    const perspective = 1 / (1 + distance);
+                    const seatX = 50 + worldX * perspective * 56;
+                    const seatY = 30 - distance * perspective * 14;
+                    const depth = perspective;
+                    const playerId = String(player.peerId || playerIndex);
+                    const seat = existing.get(playerId) || document.createElement('span');
+                    existing.delete(playerId);
+                    seat.dataset.playerId = playerId;
+                    seat.className = 'fighter-seat';
+                    seat.classList.toggle('is-self', visualIndex === 0);
+                    seat.style.setProperty('--seat-angle', `${-worldX * 22}deg`);
+                    seat.classList.toggle('is-starter', playerIndex === gameState.currentStarterIndex);
+                    let avatar = seat.querySelector('.fighter-seat-avatar');
+                    if (!avatar) {
+                        avatar = document.createElement('span');
+                        avatar.className = 'fighter-seat-avatar';
+                        seat.appendChild(avatar);
+                    }
+                    avatar.textContent = player.emoji || player.icon || '👤';
+                    seat.title = player.name || player.nickname || 'プレイヤー';
+                    seat.style.setProperty('--seat-x', `${seatX}%`);
+                    seat.style.setProperty('--seat-y', `${seatY}%`);
+                    seat.style.setProperty('--seat-width', `${seatWidth}px`);
+                    seat.style.setProperty('--seat-scale', (0.58 + depth * 0.56).toFixed(2));
+                    seat.style.setProperty('--seat-opacity', (0.24 + depth * 0.16).toFixed(2));
+                    seat.style.setProperty('--float-delay', `${visualIndex * -0.8}s`);
+                    seat.style.zIndex = String(Math.round(depth * 10));
+                    if (!seat.isConnected) orbit.appendChild(seat);
+                });
+                existing.forEach(seat => seat.remove());
+            }
+
+            function renderGamePlayersStrip() {
+                const strip = getElement('gamePlayersList');
+                if (!strip) return;
+                const players = Array.isArray(gameState.players) ? gameState.players : [];
+                strip.innerHTML = '';
+                players.forEach((p, idx) => {
+                    const pill = document.createElement('div');
+                    const isStarter = idx === gameState.currentStarterIndex;
+                    const isDone = (gameState.phase === 'number' && p.selectedNumber !== null && p.selectedNumber !== undefined) ||
+                                   ((gameState.phase === 'word' || gameState.phase === 'result') && Boolean(p.hasSubmittedWord));
+                    pill.className = 'player-live-pill';
+                    if (isStarter) pill.classList.add('is-starter');
+                    if (isDone) pill.classList.add('is-done');
+
+                    const iconSpan = document.createElement('span');
+                    iconSpan.textContent = p.emoji || p.icon || '👤';
+                    const nameSpan = document.createElement('span');
+                    nameSpan.textContent = (p.name || p.nickname || 'Guest') + (p.peerId === client?.peerId ? ' (自分)' : '');
+                    pill.append(iconSpan, nameSpan);
+
+                    if (isDone) {
+                        const tag = document.createElement('span');
+                        tag.className = 'pill-tag';
+                        tag.textContent = gameState.phase === 'number' ? '選択済' : '勝抜';
+                        pill.appendChild(tag);
+                    } else if (isStarter) {
+                        const tag = document.createElement('span');
+                        tag.className = 'pill-tag';
+                        tag.textContent = '親';
+                        pill.appendChild(tag);
+                    }
+                    strip.appendChild(pill);
+                });
+            }
+
+            function syncPhaseStepper(phase) {
+                const map = { dosukoi: 'stepDosukoi', number: 'stepNumber', word: 'stepWord' };
+                Object.entries(map).forEach(([key, id]) => {
+                    const el = getElement(id);
+                    if (el) el.classList.toggle('is-active', key === phase);
+                });
+            }
+
+            function renderKanaPalette() {
+                const grid = getElement('kanaGrid');
+                if (!grid) return;
+                const currentVal = (getElement('dosukoiInput')?.value || '').trim();
+                const chars = activeKanaTab === 'dakuon' ? DAKUON_CHARS : SEION_CHARS;
+                grid.innerHTML = '';
+                chars.forEach(ch => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'kana-key dosukoi-pressable';
+                    btn.textContent = ch;
+                    const prohibited = PROHIBITED_CHARS.has(ch);
+                    btn.disabled = prohibited;
+                    if (currentVal === ch) btn.classList.add('is-selected');
+                    if (!prohibited) {
+                        btn.onclick = () => {
+                            const inp = getElement('dosukoiInput');
+                            if (inp) {
+                                inp.value = ch;
+                                renderKanaPalette();
+                            }
+                        };
+                        window.attachDosukoiPressMotion?.(btn);
+                    }
+                    grid.appendChild(btn);
+                });
+            }
+
+            function syncWordProgress() {
+                const input = getElement('wordInput');
+                const headBadge = getElement('wordHeadBadge');
+                const lengthMeter = getElement('wordLengthMeter');
+                const submitBtn = getElement('wordSubmitBtn');
+                if (!input || !headBadge || !lengthMeter) return;
+
+                const val = input.value.trim();
+                const targetChar = gameState.turnConfig.char || '';
+                const targetLen = gameState.turnConfig.totalNumber || 0;
+                const headOk = Boolean(targetChar) && val.startsWith(targetChar);
+                const lenOk = targetLen > 0 && val.length === targetLen;
+
+                headBadge.textContent = headOk ? `「${targetChar}」一致 ✓` : `頭文字「${targetChar}」`;
+                headBadge.classList.toggle('is-ok', headOk);
+                lengthMeter.textContent = `${val.length} / ${targetLen} 文字`;
+                lengthMeter.style.color = lenOk ? '#96f2d7' : '';
+                if (submitBtn) {
+                    submitBtn.style.opacity = (headOk && lenOk) ? '1' : '0.78';
+                }
+            }
+
+            function syncRoomPlayerPill() {
+                const label = getElement('roomPlayerNameLabel');
+                if (!label) return;
+                const name = playerProfile?.nickname || localStorage.getItem('essential_profile_name') || localStorage.getItem('dosukoi_nickname') || '';
+                label.textContent = name ? `プレイヤー: ${name}` : 'ゲスト（タップして名前設定）';
+            }
+
+            function setRoomCodeDisplays(code) {
+                const display = getElement('roomCodeDisplay');
+                if (display) {
+                    display.textContent = code || '------';
+                    display.classList.remove('flip-in');
+                    void display.offsetWidth;
+                    display.classList.add('flip-in');
+                }
+                const hudCode = getElement('hudRoomCodeText');
+                if (hudCode) hudCode.textContent = code || '------';
+                const legacyCode = getElement('gameRoomCode');
+                if (legacyCode) legacyCode.textContent = code || '------';
+            }
+
+            function updateWaitingScreen(roomData) {
+                if (roomData && roomData.players) {
+                    gameState.players = Array.isArray(roomData.players)
+                        ? roomData.players
+                        : Object.values(roomData.players);
+                }
+                const players = Array.isArray(gameState.players) ? gameState.players : [];
+                renderThroneAvatars(players);
+                renderFighterOrbit('waitingFighterOrbit');
+
+                const countSpan = getElement('memberCount');
+                if (countSpan) countSpan.textContent = `${players.length} / 10`;
+
+                const listContainer = getElement('waitingMemberList');
+                if (listContainer) {
+                    listContainer.innerHTML = '';
+                    players.forEach((player, index) => {
+                        const div = document.createElement('div');
+                        div.className = 'menu-item-chip';
+                        div.style.animationDelay = `${Math.min(index * 28, 220)}ms`;
+
+                        const avatar = document.createElement('span');
+                        avatar.className = 'avatar-emoji';
+                        avatar.textContent = player.emoji || player.icon || '👤';
+
+                        const memberCopy = document.createElement('span');
+                        memberCopy.className = 'member-copy';
+                        const memberName = document.createElement('strong');
+                        memberName.textContent = player.name || player.nickname || 'Unknown';
+                        const memberState = document.createElement('small');
+                        memberState.textContent = player.peerId === client?.peerId ? 'あなた' : '準備完了';
+                        memberCopy.append(memberName, memberState);
+
+                        div.append(avatar, memberCopy);
+                        if (player.peerId === roomData?.host || player.isHost) {
+                            const hostBadge = document.createElement('span');
+                            hostBadge.className = 'host-badge';
+                            hostBadge.textContent = 'HOST';
+                            div.appendChild(hostBadge);
+                        }
+                        listContainer.appendChild(div);
+                    });
+
+                    const visibleSlots = Math.max(0, Math.min(4, 10) - players.length);
+                    for (let index = 0; index < visibleSlots; index += 1) {
+                        const slot = document.createElement('div');
+                        slot.className = 'menu-item-chip waiting-slot';
+                        slot.innerHTML = '<span class="slot-pulse"></span><span>参加待ち</span>';
+                        listContainer.appendChild(slot);
+                    }
+                }
+
+                const startBtn = getElement('startGameBtn');
+                if (startBtn && isHost) {
+                    startBtn.classList.remove('hidden');
+                    startBtn.disabled = players.length < 2;
+                    startBtn.textContent = players.length < 2 ? '参加者を待っています' : 'BATTLE START';
+                } else if (startBtn) {
+                    startBtn.classList.add('hidden');
+                }
+            }
+
+            document.addEventListener('DOMContentLoaded', async () => {
+                loadPlayerProfile();
+                renderThroneAvatars();
+                syncRoomPlayerPill();
+                renderKanaPalette();
+                // 通信待機でUI操作がブロックされないよう、先にすべてのUIイベントを接続する。
+                setupUI();
+
+                if (window.irohClient) {
+                    client = window.irohClient;
+                    setupClientListeners();
+                    if (!client.isConnected) {
+                        try {
+                            await client.initialize();
+                        } catch (e) { console.error("Init failed", e); }
+                    }
+                }
+            });
+
+            window.loadPlayerProfile = function () {
+                if (window.profileManager) {
+                    playerProfile = window.profileManager.getProfile();
+                }
+                const stored = localStorage.getItem('essential_profile_name') || localStorage.getItem('dosukoi_nickname');
+                if (!playerProfile) {
+                    playerProfile = { nickname: stored || 'Guest', emoji: '👤' };
+                } else if (stored && !playerProfile.nickname) {
+                    playerProfile.nickname = stored;
+                }
+                if (!playerProfile.name && playerProfile.nickname) {
+                    playerProfile.name = playerProfile.nickname;
+                }
+                syncRoomPlayerPill();
+                renderThroneAvatars();
+            };
+
+            function setupUI() {
+                const attachPressMotion = (element) => {
+                    if (!element || element.dataset.pressMotionAttached === 'true') return;
+                    element.dataset.pressMotionAttached = 'true';
+                    element.classList.add('dosukoi-pressable');
+                    const release = () => element.classList.remove('is-pressing');
+                    element.addEventListener('pointerdown', () => element.classList.add('is-pressing'), { passive: true });
+                    ['pointerup', 'pointercancel', 'pointerleave'].forEach(ev => element.addEventListener(ev, release, { passive: true }));
+                };
+                window.attachDosukoiPressMotion = attachPressMotion;
+                document.querySelectorAll('button, .glass-card').forEach(attachPressMotion);
+
+                // イントロカードの 3D ポインターチルト＆スペキュラー追従
+                const introStage = getElement('dosukoiIntroStage');
+                const avatarCards = Array.from(document.querySelectorAll('.dosukoi-avatar-card'));
+                if (introStage && avatarCards.length) {
+                    const updateCardTilt = (clientX, clientY) => {
+                        const rect = introStage.getBoundingClientRect();
+                        const nx = ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+                        const ny = ((clientY - rect.top) / Math.max(rect.height, 1)) * 2 - 1;
+                        avatarCards.forEach(card => {
+                            card.style.setProperty('--tilt-ry', `${(nx * 10).toFixed(2)}deg`);
+                            card.style.setProperty('--tilt-rx', `${(-ny * 8).toFixed(2)}deg`);
+                            card.style.setProperty('--glare-x', `${50 + nx * 32}%`);
+                            card.style.setProperty('--glare-y', `${35 + ny * 30}%`);
+                        });
+                    };
+                    introStage.addEventListener('pointermove', (e) => updateCardTilt(e.clientX, e.clientY), { passive: true });
+                    introStage.addEventListener('pointerleave', () => {
+                        avatarCards.forEach(card => {
+                            card.style.setProperty('--tilt-ry', '0deg');
+                            card.style.setProperty('--tilt-rx', '0deg');
+                        });
+                    }, { passive: true });
+                }
+
+                // 「遊ぶ」押下：イントロからルーム選択へ
+                const introScreen = getElement('dosukoiIntroScreen');
+                const roomScreen = getElement('dosukoiRoomScreen');
+                const playButton = getElement('dosukoiPlayBtn');
+                if (playButton && introScreen && roomScreen) {
+                    playButton.onclick = () => {
+                        playButton.disabled = true;
+                        playButton.classList.remove('is-pressing');
+                        window.dosukoi3DStage?.setMode('room');
+                        window.dosukoi3DStage?.pulse('number');
+                        introScreen.classList.add('is-exiting');
+                        roomScreen.classList.add('is-visible');
+                        setTimeout(() => {
+                            introScreen.style.display = 'none';
+                        }, 480);
+                    };
+                }
+
+                getElement('roomPlayerPill')?.addEventListener('click', () => {
+                    getElement('profileShortcutBtn')?.click();
+                });
+
+                getElement('createRoomBtn')?.addEventListener('click', () => createRoom());
+
+                getElement('joinRoomBtn')?.addEventListener('click', () => {
+                    const input = getElement('roomCodeInput');
+                    const code = (input?.value || '').trim().toUpperCase();
+                    if (code.length === 6) {
+                        joinRoom(code);
+                    } else {
+                        window.showAlert('6桁のルームコードを入力してください', '入力エラー');
+                    }
+                });
+
+                const roomInput = getElement('roomCodeInput');
+                if (roomInput) {
+                    roomInput.addEventListener('input', () => {
+                        roomInput.value = roomInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+                    });
+                    roomInput.addEventListener('keydown', (e) => {
+                        if (e.key === 'Enter') getElement('joinRoomBtn')?.click();
+                    });
+                }
+
+                // 貼り付け連携
+                const pasteButton = getElement('pasteRoomCodeBtn');
+                const pasteStatus = getElement('pasteRoomCodeStatus');
+                const applyPastedRoomCode = (sourceText) => {
+                    const match = String(sourceText || '').toUpperCase().match(/[A-Z0-9]{6}/);
+                    if (!roomInput || !match) {
+                        if (pasteStatus) pasteStatus.textContent = '6桁のルームIDが見つかりませんでした';
+                        return;
+                    }
+                    roomInput.value = match[0];
+                    roomInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    if (pasteStatus) pasteStatus.textContent = 'ルームIDを貼り付けました';
+                };
+                if (window.essentialClipboard) {
+                    window.essentialClipboard.onmessage = (event) => applyPastedRoomCode(event.data);
+                }
+                pasteButton?.addEventListener('click', async () => {
+                    if (pasteStatus) pasteStatus.textContent = 'クリップボードを確認中…';
+                    if (window.essentialClipboard?.postMessage) {
+                        window.essentialClipboard.postMessage('paste-room-code');
+                        return;
+                    }
+                    try {
+                        applyPastedRoomCode(await navigator.clipboard.readText());
+                    } catch (error) {
+                        if (pasteStatus) pasteStatus.textContent = '入力欄を長押しして貼り付けてください';
+                    }
+                });
+
+                function leaveDosukoiRoom() {
+                    try {
+                        if (client) client.leaveRoom();
+                    } catch (e) {
+                        console.error("Error leaving room:", e);
+                    }
+                    roomCode = null;
+                    isHost = false;
+                    gameState.players = [];
+                    gameState.phase = 'waiting';
+                    gameState.wordHistory = [];
+                    gameState.currentStarterIndex = -1;
+                    renderFighterOrbit();
+                    renderThroneAvatars();
+                    setRoomCodeDisplays('------');
+                    getElement('waitingMemberList')?.replaceChildren();
+                    getElement('gamePlayersList')?.replaceChildren();
+                    if (getElement('turnInfo')) getElement('turnInfo').textContent = '';
+                    if (getElement('gameLog')) {
+                        getElement('gameLog').innerHTML = '<div class="history-empty">言葉が提出されると、ここに判定カードが届きます。</div>';
+                    }
+                    updateStatus('待機中...');
+                    getElement('roundResultCutin')?.classList.remove('is-showing');
+                    switchScreen('dosukoiMenuScreen');
+                    window.dosukoi3DStage?.setMode('room');
+                    const intro = getElement('dosukoiIntroScreen');
+                    const room = getElement('dosukoiRoomScreen');
+                    if (intro) {
+                        intro.classList.remove('is-exiting');
+                        intro.style.display = 'none';
+                    }
+                    if (room) {
+                        room.classList.remove('hidden');
+                        room.classList.add('is-visible');
+                        room.style.display = 'flex';
+                    }
+                }
+
+                getElement('dosukoiWaitingBackBtn')?.addEventListener('click', leaveDosukoiRoom);
+                getElement('leaveGameBtn')?.addEventListener('click', async () => {
+                    const ok = await window.showCustomConfirm('対戦中のルームから退出しますか？', 'ルーム退出');
+                    if (ok) leaveDosukoiRoom();
+                });
+
+                getElement('startGameBtn')?.addEventListener('click', () => {
+                    if (client) client.startGame();
+                });
+
+                function copyRoomCode() {
+                    if (!roomCode) return;
+                    const finishCopy = () => {
+                        const btn = getElement('copyCodeBtn');
+                        if (btn) {
+                            btn.classList.add('copied');
+                            btn.textContent = 'コピー済';
+                            setTimeout(() => {
+                                btn.classList.remove('copied');
+                                btn.textContent = 'コピー';
+                            }, 1400);
+                        }
+                        window.showDosukoiToast(`招待コード ${roomCode} をコピーしました`);
+                    };
+                    if (navigator.clipboard?.writeText) {
+                        navigator.clipboard.writeText(roomCode).then(finishCopy).catch(finishCopy);
+                    } else {
+                        finishCopy();
+                    }
+                }
+                getElement('copyCodeBtn')?.addEventListener('click', copyRoomCode);
+                getElement('hudRoomChip')?.addEventListener('click', copyRoomCode);
+
+                // 五十音パレットのタブ切替
+                document.querySelectorAll('.kana-tab-btn').forEach(tabBtn => {
+                    tabBtn.addEventListener('click', () => {
+                        activeKanaTab = tabBtn.dataset.kanaTab || 'seion';
+                        document.querySelectorAll('.kana-tab-btn').forEach(b => b.classList.toggle('is-active', b === tabBtn));
+                        renderKanaPalette();
+                    });
+                });
+
+                // どすこい 1 文字入力
+                const dInput = getElement('dosukoiInput');
+                dInput?.addEventListener('compositionstart', () => { isDosukoiComposing = true; });
+                dInput?.addEventListener('compositionend', () => {
+                    isDosukoiComposing = false;
+                    renderKanaPalette();
+                });
+                dInput?.addEventListener('input', () => {
+                    if (!isDosukoiComposing) renderKanaPalette();
+                });
+                dInput?.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter' && !isDosukoiComposing && !e.isComposing) triggerDosukoi();
+                });
+                getElement('dosukoiBtn')?.addEventListener('click', triggerDosukoi);
+
+                // 単語入力（IME変換中誤送信ガード＋リアルタイム文字数判定）
+                const wInput = getElement('wordInput');
+                wInput?.addEventListener('compositionstart', () => { isWordComposing = true; });
+                wInput?.addEventListener('compositionend', () => {
+                    isWordComposing = false;
+                    syncWordProgress();
+                });
+                wInput?.addEventListener('input', syncWordProgress);
+                wInput?.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter' && !isWordComposing && !e.isComposing) submitWord();
+                });
+                getElement('wordSubmitBtn')?.addEventListener('click', submitWord);
+            }
+
+            async function createRoom() {
+                if (!client && window.irohClient) client = window.irohClient;
+                if (!client || !client.isConnected) {
+                    try {
+                        if (!client) client = window.irohClient;
+                        await client.initialize();
+                    } catch (e) {
+                        window.showAlert('サーバー接続に失敗しました。通信状態を確認してください。');
+                        return;
+                    }
+                }
+                try {
+                    const roomId = await client.createRoom(playerProfile.nickname, playerProfile.emoji);
+                    roomCode = roomId;
+                    isHost = true;
+                    gameState.players = [{ ...playerProfile, peerId: client.peerId, isHost: true }];
+                    updateWaitingScreen({ players: gameState.players, host: client.peerId });
+                    switchScreen('dosukoiWaitingScreen');
+                    setRoomCodeDisplays(roomCode);
+                    window.dosukoi3DStage?.setMode('waiting');
+                } catch (e) {
+                    window.showAlert('ルーム作成に失敗しました: ' + (e.message || e));
+                }
+            }
+
+            async function joinRoom(code) {
+                if (!client) return;
+                try {
+                    await client.joinRoom(code, playerProfile.nickname, playerProfile.emoji);
+                    roomCode = code;
+                    isHost = false;
+                    switchScreen('dosukoiWaitingScreen');
+                    setRoomCodeDisplays(roomCode);
+                    window.dosukoi3DStage?.setMode('waiting');
+                    gameState.players = [{ ...playerProfile, peerId: client.peerId, isHost: false }];
+                    updateWaitingScreen({ players: gameState.players, host: '' });
+                } catch (e) {
+                    window.showAlert('ルーム参加に失敗しました: ' + (e.message || e));
+                }
+            }
+
+            function setupClientListeners() {
+                client.on('room_joined', (data) => {
+                    roomCode = data.roomId;
+                    isHost = data.room.host === client.peerId;
+                    updateWaitingScreen(data.room);
+                    switchScreen('dosukoiWaitingScreen');
+                    setRoomCodeDisplays(roomCode);
+                    window.dosukoi3DStage?.setMode('waiting');
+                });
+
+                client.on('room_created', (data) => {
+                    roomCode = data.roomId;
+                    isHost = true;
+                    updateWaitingScreen(data.room);
+                    switchScreen('dosukoiWaitingScreen');
+                    setRoomCodeDisplays(roomCode);
+                    window.dosukoi3DStage?.setMode('waiting');
+                });
+
+                client.on('player_joined', (data) => {
+                    updateWaitingScreen(data);
+                    if (['dosukoi', 'number', 'word', 'result'].includes(gameState.phase)) {
+                        renderFighterOrbit();
+                        renderGamePlayersStrip();
+                    }
+                });
+
+                client.on('player_left', (data) => {
+                    updateWaitingScreen(data);
+                    if (gameState.phase !== 'waiting' && gameState.players.length <= 1) {
+                        window.showAlert('人数が不足したためルームを閉じます');
+                        setTimeout(() => location.reload(), 1400);
+                    }
+                });
+
+                client.on('game_started', (data) => {
+                    gameState.players = data.players.map(p => ({ ...p, status: 'playing' }));
+                    renderFighterOrbit();
+                    if (isHost) {
+                        const initialIndex = Math.floor(Math.random() * gameState.players.length);
+                        client.broadcastEvent('dosukoi_sync_starter', { index: initialIndex });
+                    }
+                });
+
+                client.on('dosukoi_sync_next_turn', (payload) => {
+                    gameState.currentStarterIndex = payload.index;
+                    startDosukoiPhase();
+                });
+
+                client.on('dosukoi_turn_start', handleTurnStart);
+                client.on('dosukoi_number_selected', handleNumberSelected);
+                client.on('dosukoi_keyword_fixed', handleKeywordFixed);
+                client.on('dosukoi_word_submitted', handleWordSubmitted);
+                client.on('dosukoi_vote_cast', handleVoteCast);
+                client.on('dosukoi_word_approved', handleWordApproved);
+                client.on('dosukoi_word_rejected', handleWordRejected);
+                client.on('dosukoi_round_end', handleRoundEnd);
+
+                client.on('dosukoi_sync_starter', (payload) => {
+                    gameState.currentStarterIndex = payload.index;
+                    switchScreen('dosukoiGameScreen');
+                    window.dosukoi3DStage?.setMode('game');
+                    startDosukoiPhase();
+                });
+            }
+
+            // Phase 1: どすこい
+            function startDosukoiPhase() {
+                gameState.phase = 'dosukoi';
+                syncPhaseStepper('dosukoi');
+                getElement('roundResultCutin')?.classList.remove('is-showing');
+                renderFighterOrbit();
+
+                const starterIndex = gameState.currentStarterIndex;
+                const starter = gameState.players[starterIndex];
+                const isMyTurn = (starter && starter.peerId === client.peerId);
+
+                const controls = getElement('dosukoiControls');
+                const waitCard = getElement('dosukoiWaitingTurnCard');
+                const support = getElement('dosukoiSupportText');
+
+                if (isMyTurn) {
+                    updateStatus('あなたの番です！ 最初のひらがな 1 文字を叫ぼう');
+                    if (support) support.textContent = '下の五十音ボタンをタップするか直接入力して「叫ぶ」を押してください';
+                    getElement('phaseDosukoi').classList.add('active');
+                    getElement('phaseDosukoi').classList.remove('hidden');
+                    if (controls) controls.classList.remove('hidden');
+                    if (waitCard) waitCard.classList.add('hidden');
+                    if (getElement('dosukoiInput')) getElement('dosukoiInput').value = '';
+                    renderKanaPalette();
+                } else {
+                    const starterName = starter ? (starter.name || starter.nickname || '相手') : '相手';
+                    updateStatus(`${starterName} さんが一文字を選んでいます...`);
+                    if (support) support.textContent = `${starterName} さんの合図を待っています`;
+                    getElement('phaseDosukoi').classList.add('active');
+                    getElement('phaseDosukoi').classList.remove('hidden');
+                    if (controls) controls.classList.add('hidden');
+                    if (waitCard) {
+                        waitCard.classList.remove('hidden');
+                        waitCard.textContent = `${starterName} さんが最初のひらがなを選んでいます…`;
+                    }
+                }
+
+                getElement('phaseNumber').classList.remove('active');
+                getElement('phaseNumber').classList.add('hidden');
+                getElement('phaseWord').classList.remove('active');
+                getElement('phaseWord').classList.add('hidden');
+                if (getElement('turnInfo')) getElement('turnInfo').textContent = '';
+                const logEl = getElement('gameLog');
+                if (logEl) logEl.innerHTML = '<div class="history-empty">言葉が提出されると、ここに判定カードが届きます。</div>';
+
+                gameState.turnConfig = { char: '', totalNumber: 0 };
+                gameState.wordHistory = [];
+                gameState.players.forEach(p => {
+                    p.selectedNumber = null;
+                    p.hasSubmittedWord = false;
+                });
+                renderGamePlayersStrip();
+            }
+
+            function triggerDosukoi() {
+                if (gameState.phase !== 'dosukoi') return;
+                const input = getElement('dosukoiInput');
+                const char = (input?.value || '').trim().substring(0, 1);
+                if (!char) {
+                    window.showAlert('ひらがなを 1 文字選んでください');
+                    return;
+                }
+                if (!char.match(/^[ぁ-んー]*$/)) {
+                    window.showAlert('ひらがなを入力してください');
+                    return;
+                }
+                if (PROHIBITED_CHARS.has(char)) {
+                    window.showAlert(`「${char}」は使用できません`);
+                    return;
+                }
+                client.broadcastEvent('dosukoi_turn_start', {
+                    starterId: client.peerId,
+                    char: char
+                });
+            }
+
+            function handleTurnStart(payload) {
+                gameState.phase = 'number';
+                gameState.turnConfig.char = payload.char;
+                syncPhaseStepper('number');
+                window.dosukoi3DStage?.pulse('dosukoi');
+                updateStatus(`「${payload.char}」！ 全員で数字を選択しよう！`);
+
+                getElement('phaseDosukoi').classList.remove('active');
+                getElement('phaseDosukoi').classList.add('hidden');
+                getElement('phaseNumber').classList.remove('hidden');
+                getElement('phaseNumber').classList.add('active');
+
+                generateNumberButtons();
+                renderGamePlayersStrip();
+            }
+
+            // Phase 2: 数字選択
+            function generateNumberButtons() {
+                const grid = getElement('numberGrid');
+                if (!grid) return;
+                grid.innerHTML = '';
+
+                const count = gameState.players.length;
+                let min = 0, max = 0;
+                if (count == 2) { min = 1; max = 6; }
+                else if (count == 3) { min = 1; max = 4; }
+                else if (count == 4) { min = 1; max = 3; }
+                else if (count == 5) { min = 0; max = 3; }
+                else { min = 0; max = 2; }
+
+                for (let i = min; i <= max; i++) {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'number-btn dosukoi-pressable';
+                    btn.textContent = String(i);
+                    btn.onclick = () => selectNumber(i, btn);
+                    window.attachDosukoiPressMotion?.(btn);
+                    grid.appendChild(btn);
+                }
+            }
+
+            function selectNumber(num, btnElement) {
+                if (gameState.phase !== 'number') return;
+                document.querySelectorAll('.number-btn').forEach(b => b.classList.remove('selected'));
+                btnElement.classList.add('selected');
+                window.dosukoi3DStage?.pulse('number');
+
+                client.broadcastEvent('dosukoi_number_selected', {
+                    peerId: client.peerId,
+                    number: num
+                });
+
+                const myPlayer = gameState.players.find(p => p.peerId === client.peerId);
+                if (myPlayer) myPlayer.selectedNumber = num;
+                renderGamePlayersStrip();
+                updateStatus('他のプレイヤーの数字選択を待っています...');
+
+                if (isHost) checkAllNumbersSelected();
+            }
+
+            function handleNumberSelected(payload) {
+                const player = gameState.players.find(p => p.peerId === payload.peerId);
+                if (player) player.selectedNumber = payload.number;
+                renderGamePlayersStrip();
+                if (isHost) checkAllNumbersSelected();
+            }
+
+            function checkAllNumbersSelected() {
+                const allSelected = gameState.players.every(p => p.selectedNumber !== null && p.selectedNumber !== undefined);
+                if (allSelected) {
+                    const total = gameState.players.reduce((sum, p) => sum + p.selectedNumber, 0);
+                    client.broadcastEvent('dosukoi_keyword_fixed', { total: total });
+                }
+            }
+
+            // Phase 3: 単語入力 & 投票
+            function handleKeywordFixed(payload) {
+                gameState.phase = 'word';
+                gameState.turnConfig.totalNumber = payload.total;
+                syncPhaseStepper('word');
+                window.dosukoi3DStage?.pulse('dosukoi');
+                updateStatus(`早い者勝ち！「${gameState.turnConfig.char}」から始まる ${payload.total} 文字を提出しよう！`);
+
+                getElement('phaseNumber').classList.remove('active');
+                getElement('phaseNumber').classList.add('hidden');
+                getElement('phaseWord').classList.remove('hidden');
+                getElement('phaseWord').classList.add('active');
+
+                getElement('reqChar').textContent = gameState.turnConfig.char;
+                getElement('reqCount').textContent = gameState.turnConfig.totalNumber;
+
+                ['condCharCard', 'condCountCard'].forEach(id => {
+                    const card = getElement(id);
+                    if (card) {
+                        card.classList.remove('flip-card');
+                        void card.offsetWidth;
+                        card.classList.add('flip-card');
+                    }
+                });
+
+                getElement('wordInputArea')?.classList.remove('hidden');
+                getElement('wordWonBanner')?.classList.add('hidden');
+                const wInput = getElement('wordInput');
+                if (wInput) wInput.value = '';
+                syncWordProgress();
+
+                if (getElement('turnInfo')) {
+                    getElement('turnInfo').textContent = `お題:「${gameState.turnConfig.char}」から始まる ${gameState.turnConfig.totalNumber}文字`;
+                }
+                renderGamePlayersStrip();
+            }
+
+            function submitWord() {
+                if (gameState.phase !== 'word') return;
+                const input = getElement('wordInput');
+                const word = (input?.value || '').trim();
+                const config = gameState.turnConfig;
+
+                if (word.length !== config.totalNumber) {
+                    window.showAlert(`${config.totalNumber}文字ではありません（現在 ${word.length}文字）`);
+                    return;
+                }
+                if (!word.startsWith(config.char)) {
+                    window.showAlert(`「${config.char}」から始まっていません`);
+                    return;
+                }
+                const approvedWords = gameState.wordHistory.filter(w => w.status === 'approved').map(w => w.word);
+                if (approvedWords.includes(word)) {
+                    window.showAlert('その単語は既に承認済みです');
+                    return;
+                }
+
+                client.broadcastEvent('dosukoi_word_submitted', {
+                    peerId: client.peerId,
+                    word: word,
+                    timestamp: Date.now()
+                });
+                if (input) input.value = '';
+                syncWordProgress();
+                updateStatus('他のプレイヤーの承認を待っています...');
+            }
+
+            function handleWordSubmitted(payload) {
+                gameState.wordHistory.push({
+                    ...payload,
+                    approvals: [],
+                    rejections: [],
+                    status: 'pending'
+                });
+                renderGameLog();
+            }
+
+            function renderGameLog() {
+                const logDiv = getElement('gameLog');
+                if (!logDiv) return;
+                logDiv.innerHTML = '';
+
+                const visibleEntries = [...gameState.wordHistory]
+                    .filter(entry => entry.status !== 'rejected')
+                    .sort((a, b) => {
+                        // 未投票で他人が出した審査中カードを最優先で上へ配置する。
+                        const aVoteWait = a.status === 'pending' && a.peerId !== client.peerId &&
+                            !a.approvals.includes(client.peerId) && !a.rejections.includes(client.peerId);
+                        const bVoteWait = b.status === 'pending' && b.peerId !== client.peerId &&
+                            !b.approvals.includes(client.peerId) && !b.rejections.includes(client.peerId);
+                        if (aVoteWait !== bVoteWait) return aVoteWait ? -1 : 1;
+                        return b.timestamp - a.timestamp;
+                    });
+
+                if (!visibleEntries.length) {
+                    logDiv.innerHTML = '<div class="history-empty">言葉が提出されると、ここに判定カードが届きます。</div>';
+                    return;
+                }
+
+                visibleEntries.forEach(entry => {
+                    const player = gameState.players.find(p => p.peerId === entry.peerId);
+                    const isMe = entry.peerId === client.peerId;
+
+                    const item = document.createElement('div');
+                    item.className = `log-item ${entry.status}`;
+
+                    let actionHtml = '';
+                    if (!isMe && entry.status === 'pending') {
+                        const hasVoted = entry.approvals.includes(client.peerId) || entry.rejections.includes(client.peerId);
+                        if (!hasVoted) {
+                            actionHtml = `
+                                <div class="vote-actions">
+                                    <button type="button" class="vote-btn approve">承認 ✓</button>
+                                    <button type="button" class="vote-btn reject">却下 ✕</button>
+                                </div>
+                            `;
+                        } else {
+                            actionHtml = `<span class="voted-mark">投票済み</span>`;
+                        }
+                    }
+
+                    let statusLabel = '審査中';
+                    if (entry.status === 'approved') statusLabel = '承認 ✓';
+                    if (entry.status === 'rejected') statusLabel = '却下';
+
+                    item.innerHTML = `
+                        <div class="log-content">
+                            <span class="log-word"></span>
+                            <span class="log-player"></span>
+                            <span class="log-status"></span>
+                        </div>
+                        ${actionHtml}
+                    `;
+                    item.querySelector('.log-word').textContent = entry.word;
+                    item.querySelector('.log-player').textContent = `(${player ? (player.name || player.nickname) : 'Unknown'})`;
+                    item.querySelector('.log-status').textContent = `${statusLabel} · ${entry.approvals.length}/${entry.rejections.length}`;
+                    item.querySelectorAll('button').forEach(button => {
+                        button.addEventListener('click', () => window.castVote(
+                            entry.word, entry.peerId, button.classList.contains('approve') ? 'approve' : 'reject'
+                        ));
+                        window.attachDosukoiPressMotion?.(button);
+                    });
+                    logDiv.appendChild(item);
+                });
+            }
+
+            window.castVote = (word, targetId, type) => {
+                client.broadcastEvent('dosukoi_vote_cast', {
+                    voterId: client.peerId,
+                    targetWord: word,
+                    targetId: targetId,
+                    voteType: type
+                });
+            };
+
+            function handleVoteCast(payload) {
+                const { voterId, targetWord, targetId, voteType } = payload;
+                const entry = gameState.wordHistory.find(w => w.word === targetWord && w.peerId === targetId);
+                if (!entry) return;
+
+                if (voteType === 'approve') {
+                    if (!entry.approvals.includes(voterId)) entry.approvals.push(voterId);
+                } else {
+                    if (!entry.rejections.includes(voterId)) entry.rejections.push(voterId);
+                }
+                renderGameLog();
+
+                if (isHost && entry.status === 'pending') {
+                    const playerCount = gameState.players.length;
+                    const threshold = (playerCount === 2) ? 1 : 2;
+                    const validApprovals = entry.approvals.filter(id => id !== targetId);
+                    const validRejections = entry.rejections.filter(id => id !== targetId);
+
+                    if (validApprovals.length >= threshold) {
+                        client.broadcastEvent('dosukoi_word_approved', { word: targetWord, peerId: targetId });
+                    } else if (validRejections.length >= threshold) {
+                        client.broadcastEvent('dosukoi_word_rejected', { word: targetWord, peerId: targetId });
+                    }
+                }
+            }
+
+            function handleWordApproved(payload) {
+                const entry = gameState.wordHistory.find(w => w.word === payload.word && w.peerId === payload.peerId);
+                if (entry) {
+                    entry.status = 'approved';
+                    renderGameLog();
+                    window.dosukoi3DStage?.pulse('word_ok');
+
+                    const pIndex = gameState.players.findIndex(p => p.peerId === payload.peerId);
+                    if (pIndex !== -1) {
+                        gameState.players[pIndex].hasSubmittedWord = true;
+                        if (payload.peerId === client.peerId) {
+                            updateStatus('承認されました！ 勝ち抜け！');
+                            getElement('wordInputArea')?.classList.add('hidden');
+                            getElement('wordWonBanner')?.classList.remove('hidden');
+                        }
+                    }
+                    renderGamePlayersStrip();
+
+                    if (isHost) {
+                        const remaining = gameState.players.filter(p => !p.hasSubmittedWord);
+                        if (remaining.length === 1) {
+                            client.broadcastEvent('dosukoi_round_end', {
+                                loserId: remaining[0].peerId,
+                                loserName: remaining[0].name
+                            });
+                        }
+                    }
+                }
+            }
+
+            function handleWordRejected(payload) {
+                const entry = gameState.wordHistory.find(w => w.word === payload.word && w.peerId === payload.peerId);
+                if (entry) {
+                    entry.status = 'rejected';
+                    renderGameLog();
+                    if (payload.peerId === client.peerId) {
+                        updateStatus('却下されました... 別の言葉を入力してください！');
+                    }
+                }
+            }
+
+            function handleRoundEnd(payload) {
+                gameState.phase = 'result';
+                window.dosukoi3DStage?.pulse('round_end');
+                updateStatus(`勝負あり！ ${payload.loserName} さんの負け！`);
+
+                const cutin = getElement('roundResultCutin');
+                const label = getElement('roundResultLabel');
+                if (cutin && label) {
+                    label.textContent = `${payload.loserName} さんの負け！`;
+                    cutin.classList.add('is-showing');
+                }
+
+                const logDiv = getElement('gameLog');
+                if (logDiv) {
+                    const divider = document.createElement('div');
+                    divider.className = 'log-item divider';
+                    divider.textContent = `勝負あり — ${payload.loserName} Lose`;
+                    logDiv.prepend(divider);
+                }
+
+                setTimeout(() => {
+                    cutin?.classList.remove('is-showing');
+                    if (isHost) {
+                        let nextIndex = gameState.currentStarterIndex + 1;
+                        if (nextIndex >= gameState.players.length) nextIndex = 0;
+                        client.broadcastEvent('dosukoi_sync_next_turn', { index: nextIndex });
+                    }
+                }, 3000);
+            }
+
+            function switchScreen(screenId) {
+                const idMap = {
+                    'dosukoiMenu': 'dosukoiMenuScreen',
+                    'roomSelection': 'dosukoiMenuScreen',
+                    'dosukoiMenuScreen': 'dosukoiMenuScreen',
+                    'waitingScreen': 'dosukoiWaitingScreen',
+                    'dosukoiWaitingScreen': 'dosukoiWaitingScreen',
+                    'gameScreen': 'dosukoiGameScreen',
+                    'dosukoiGameScreen': 'dosukoiGameScreen'
+                };
+                const targetId = idMap[screenId] || screenId;
+
+                ['dosukoiMenuScreen', 'dosukoiWaitingScreen', 'dosukoiGameScreen'].forEach(id => {
+                    const el = getElement(id);
+                    if (el) {
+                        el.style.display = 'none';
+                        el.classList.remove('active');
+                        el.classList.add('hidden');
+                    }
+                });
+
+                const target = getElement(targetId);
+                if (target) {
+                    target.classList.remove('hidden');
+                    target.classList.add('active');
+                    target.style.display = 'flex';
+                    target.scrollTop = 0;
+                }
+                document.body.dataset.dosukoiScreen = targetId;
+                setRoomCodeDisplays(roomCode || '------');
+            }
+
+            function updateStatus(text) {
+                const el = getElement('gameStatus');
+                if (el) {
+                    el.textContent = text;
+                    el.classList.remove('status-flip');
+                    void el.offsetWidth;
+                    el.classList.add('status-flip');
+                }
+            }
+        })();
+    </script>
+
+    <!-- Viewport & クイックプロフィールシート制御 -->
+    <script>
+        let previousWidth = window.innerWidth;
+        const updateVh = () => {
+            if (window.innerWidth !== previousWidth || !document.documentElement.style.getPropertyValue('--vh')) {
+                const vh = window.innerHeight * 0.01;
+                document.documentElement.style.setProperty('--vh', `${vh}px`);
+                previousWidth = window.innerWidth;
+            }
+        };
+        window.addEventListener('resize', updateVh, { passive: true });
+        updateVh();
+
+        window.addEventListener('load', () => {
+            const panel = document.getElementById('quickProfilePanel');
+            const overlay = document.getElementById('quickProfileOverlay');
+            const profileBtn = document.getElementById('profileShortcutBtn');
+            const closeBtn = document.getElementById('closeQuickProfile');
+            const saveBtn = document.getElementById('saveQuickProfileBtn');
+            const nameInput = document.getElementById('nicknameInput');
+            const previewName = document.getElementById('profilePreviewName');
+
+            const savedName = localStorage.getItem('essential_profile_name') || localStorage.getItem('dosukoi_nickname') || '';
+            if (nameInput) nameInput.value = savedName;
+
+            const syncPreviewName = () => {
+                if (previewName && nameInput) previewName.textContent = nameInput.value.trim() || 'ゲスト';
+            };
+            syncPreviewName();
+            nameInput?.addEventListener('input', syncPreviewName);
+
+            const togglePanel = (active) => {
+                if (!panel || !overlay) return;
+                panel.classList.toggle('active', active);
+                overlay.classList.toggle('active', active);
+                document.body.classList.toggle('profile-panel-open', active);
+                panel.setAttribute('aria-hidden', String(!active));
+                if (active && nameInput) {
+                    setTimeout(() => nameInput.focus({ preventScroll: true }), 120);
+                }
+            };
+
+            profileBtn?.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                togglePanel(true);
+            }, true);
+            closeBtn?.addEventListener('click', () => togglePanel(false));
+            overlay?.addEventListener('click', () => togglePanel(false));
+
+            saveBtn?.addEventListener('click', () => {
+                const name = (nameInput?.value || '').trim();
+                if (!name) {
+                    window.showAlert('名前を入力してください', 'プロフィール');
+                    return;
+                }
+                localStorage.setItem('essential_profile_name', name);
+                localStorage.setItem('dosukoi_nickname', name);
+                if (window.EssentialProfileBridge?.postMessage) {
+                    window.EssentialProfileBridge.postMessage(JSON.stringify({ name }));
+                }
+                window.profileManager?.saveProfile({ nickname: name, emoji: '👤' });
+                window.loadPlayerProfile?.();
+                togglePanel(false);
+                window.showDosukoiToast(`名前を「${name}」に設定しました`);
+            });
+
+            const checkName = () => {
+                const name = localStorage.getItem('essential_profile_name') || localStorage.getItem('dosukoi_nickname') || '';
+                if (!name) {
+                    window.showDosukoiToast('参加前にプレイヤー名を設定してください');
+                    togglePanel(true);
+                    return false;
+                }
+                return true;
+            };
+            document.getElementById('createRoomBtn')?.addEventListener('click', (e) => {
+                if (!checkName()) {
+                    e.stopImmediatePropagation();
+                    e.preventDefault();
+                }
+            }, true);
+            document.getElementById('joinRoomBtn')?.addEventListener('click', (e) => {
+                if (!checkName()) {
+                    e.stopImmediatePropagation();
+                    e.preventDefault();
+                }
+            }, true);
+        });
+    </script>
+</body>
+
+</html>

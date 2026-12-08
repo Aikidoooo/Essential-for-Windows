@@ -1,0 +1,25 @@
+# .NET / Visual Studio / WinUI 3
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+AppPackages/
+BundleArtifacts/
+
+# Rust / Cargo native targets
+native/**/target/
+Cargo.lock
+
+# Release outputs & local temporary artifacts
+dist/
+backups/
+*.tmp
+*.part
+*.old
+*.cer
+*.msix
+.essential_*
