@@ -106,7 +106,7 @@ public static class WindowsInstallMetadata
     /// <summary>
     /// 配置済み Essential.exe の製品バージョン文字列を取得し、取得できない場合はフォールバック値を返す。
     /// </summary>
-    public static string ResolveExecutableVersion(string targetExePath, string fallbackVersion = "0.1.0")
+    public static string ResolveExecutableVersion(string targetExePath, string fallbackVersion = "0.1.1")
     {
         try
         {
@@ -126,7 +126,7 @@ public static class WindowsInstallMetadata
 
         return TryParseThreePartVersion(fallbackVersion, out int[] fb)
             ? $"{fb[0]}.{fb[1]}.{fb[2]}"
-            : "0.1.0";
+            : "0.1.1";
     }
 
     /// <summary>

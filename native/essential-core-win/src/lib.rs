@@ -882,6 +882,206 @@ pub extern "C" fn essential_gzip_unpack_paths_progress(
         }
     })
 }
+/// パスワード指定可能な複数入力パス対応・進捗コールバック付き圧縮（ZIP時は AES-256 暗号化）。
+#[unsafe(no_mangle)]
+pub extern "C" fn essential_gzip_pack_paths_secure(
+    paths_joined_utf8: *const u8,
+    paths_len: i32,
+    out_path_utf8: *const u8,
+    out_path_len: i32,
+    format_id: i32,
+    backend_id: i32,
+    chunk_len: u32,
+    password_utf8: *const u8,
+    password_len: i32,
+    cancel_flag_ptr: *const std::sync::atomic::AtomicBool,
+    progress_cb: Option<GzipProgressCallback>,
+    user_data: usize,
+    out_json_ptr: *mut *mut u8,
+    out_json_len: *mut i32,
+) -> u8 {
+    ffi_guard(0, || {
+        if out_json_ptr.is_null() || out_json_len.is_null() {
+            return 0;
+        }
+        let Some(joined) = (unsafe { read_utf8(paths_joined_utf8, paths_len) }) else {
+            write_boxed_utf8("入力パスが不正です".into(), out_json_ptr, out_json_len);
+            return 0;
+        };
+        let Some(out_path) = (unsafe { read_utf8(out_path_utf8, out_path_len) }) else {
+            write_boxed_utf8("出力パスが不正です".into(), out_json_ptr, out_json_len);
+            return 0;
+        };
+        let password = if password_utf8.is_null() || password_len <= 0 {
+            None
+        } else {
+            unsafe { read_utf8(password_utf8, password_len) }
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        };
+        let inputs = split_newline_paths(joined);
+        let format = if format_id == 1 || password.is_some() {
+            gzip_engine::ArchiveFormat::Zip
+        } else {
+            gzip_engine::ArchiveFormat::Cga
+        };
+        let opts = gzip_engine::EncodeOptions {
+            backend: parse_backend_id(backend_id),
+            nominal_chunk_len: if chunk_len == 0 {
+                gzip_engine::DEFAULT_NOMINAL_CHUNK_LEN
+            } else {
+                chunk_len
+            },
+            password,
+            ..Default::default()
+        };
+        let cancel_ref = if cancel_flag_ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*cancel_flag_ptr })
+        };
+        match gzip_engine::pack_paths(
+            &inputs,
+            std::path::Path::new(out_path),
+            format,
+            &opts,
+            cancel_ref,
+            |ev| {
+                if let Some(cb) = progress_cb {
+                    cb(ev.read_bytes, ev.total_bytes, 1, user_data);
+                }
+            },
+        ) {
+            Ok(stats) => {
+                let json = serde_json::to_string(&stats).unwrap_or_default();
+                write_boxed_utf8(json, out_json_ptr, out_json_len);
+                1
+            }
+            Err(err) => {
+                write_boxed_utf8(err.to_string(), out_json_ptr, out_json_len);
+                0
+            }
+        }
+    })
+}
+
+/// パスワード・Windows Defender AMSI スキャン・Mark of the Web 継承指定付き展開を実行する。
+#[unsafe(no_mangle)]
+pub extern "C" fn essential_gzip_unpack_paths_secure(
+    paths_joined_utf8: *const u8,
+    paths_len: i32,
+    out_path_utf8: *const u8,
+    out_path_len: i32,
+    backend_id: i32,
+    password_utf8: *const u8,
+    password_len: i32,
+    scan_malware: u8,
+    inherit_motw: u8,
+    cancel_flag_ptr: *const std::sync::atomic::AtomicBool,
+    progress_cb: Option<GzipProgressCallback>,
+    user_data: usize,
+    out_json_ptr: *mut *mut u8,
+    out_json_len: *mut i32,
+) -> u8 {
+    ffi_guard(0, || {
+        if out_json_ptr.is_null() || out_json_len.is_null() {
+            return 0;
+        }
+        let Some(joined) = (unsafe { read_utf8(paths_joined_utf8, paths_len) }) else {
+            write_boxed_utf8("入力パスが不正です".into(), out_json_ptr, out_json_len);
+            return 0;
+        };
+        let Some(out_path) = (unsafe { read_utf8(out_path_utf8, out_path_len) }) else {
+            write_boxed_utf8("出力パスが不正です".into(), out_json_ptr, out_json_len);
+            return 0;
+        };
+        let password = if password_utf8.is_null() || password_len <= 0 {
+            None
+        } else {
+            unsafe { read_utf8(password_utf8, password_len) }
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        };
+        let security = gzip_engine::UnpackSecurityOptions {
+            password,
+            scan_malware: scan_malware != 0,
+            inherit_motw: inherit_motw != 0,
+        };
+        let inputs = split_newline_paths(joined);
+        let cancel_ref = if cancel_flag_ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*cancel_flag_ptr })
+        };
+        match gzip_engine::unpack_paths_with_options(
+            &inputs,
+            std::path::Path::new(out_path),
+            parse_backend_id(backend_id),
+            gzip_engine::GzipLimits::default(),
+            &security,
+            cancel_ref,
+            |ev| {
+                if let Some(cb) = progress_cb {
+                    cb(ev.read_bytes, ev.total_bytes, 2, user_data);
+                }
+            },
+        ) {
+            Ok(stats) => {
+                let json = serde_json::to_string(&stats).unwrap_or_default();
+                write_boxed_utf8(json, out_json_ptr, out_json_len);
+                1
+            }
+            Err(err) => {
+                write_boxed_utf8(err.to_string(), out_json_ptr, out_json_len);
+                0
+            }
+        }
+    })
+}
+
+/// パスワード指定可能な完全性検証を実行する。
+#[unsafe(no_mangle)]
+pub extern "C" fn essential_gzip_verify_path_secure(
+    in_utf8: *const u8,
+    in_len: i32,
+    backend_id: i32,
+    password_utf8: *const u8,
+    password_len: i32,
+    out_json_ptr: *mut *mut u8,
+    out_json_len: *mut i32,
+) -> u8 {
+    ffi_guard(0, || {
+        if out_json_ptr.is_null() || out_json_len.is_null() {
+            return 0;
+        }
+        let Some(in_path) = (unsafe { read_utf8(in_utf8, in_len) }) else {
+            write_boxed_utf8("入力パスが不正です".into(), out_json_ptr, out_json_len);
+            return 0;
+        };
+        let password = if password_utf8.is_null() || password_len <= 0 {
+            None
+        } else {
+            unsafe { read_utf8(password_utf8, password_len) }.filter(|s| !s.is_empty())
+        };
+        match gzip_engine::verify_path_with_password(
+            std::path::Path::new(in_path),
+            parse_backend_id(backend_id),
+            gzip_engine::GzipLimits::default(),
+            password,
+        ) {
+            Ok(stats) => {
+                let json = serde_json::to_string(&stats).unwrap_or_default();
+                write_boxed_utf8(json, out_json_ptr, out_json_len);
+                1
+            }
+            Err(err) => {
+                write_boxed_utf8(err.to_string(), out_json_ptr, out_json_len);
+                0
+            }
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn essential_gzip_benchmark(
     sample_mib: i32,

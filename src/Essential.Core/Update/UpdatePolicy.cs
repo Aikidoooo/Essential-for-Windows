@@ -51,7 +51,7 @@ public static partial class UpdatePolicy
             {
                 return $"{v.Major}.{v.Minor}.{v.Build}";
             }
-            return "0.1.0";
+            return "0.1.1";
         }
     }
 

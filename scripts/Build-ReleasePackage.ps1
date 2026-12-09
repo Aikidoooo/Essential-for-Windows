@@ -19,7 +19,7 @@ $DistAppDir = Join-Path $DistDir "Essential-win-x64"
 
 [xml]$appXml = Get-Content -Path $AppCsproj -Encoding UTF8
 $Version = ($appXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
-if ([string]::IsNullOrWhiteSpace($Version)) { $Version = "0.1.0" }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = "0.1.1" }
 Write-Host "=== Essential for Windows v$Version パッケージング開始 ==="
 
 if (-not $SkipTests) {

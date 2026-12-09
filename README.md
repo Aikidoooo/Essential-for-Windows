@@ -1,9 +1,9 @@
-# Essential for Windows (`v0.1.0`)
+# Essential for Windows (`v0.1.1`)
 
 **C# (.NET 8) + WinUI 3 (Windows App SDK 1.6) + Rust ネイティブコア (`essential_core.dll`)** で構築された Windows 向けオールインワン・ユーティリティ＆生産性アプリです。
 
 ## インストールと実行（単一実行ファイル）
-[GitHub Releases](https://github.com/Aikidoooo/Essential-for-Windows/releases/latest) から `Essential-0.1.0-win-x64.exe` をダウンロードしてダブルクリックするだけで起動します。
+[GitHub Releases](https://github.com/Aikidoooo/Essential-for-Windows/releases/latest) から `Essential-0.1.1-win-x64.exe` をダウンロードしてダブルクリックするだけで起動します。
 
 - `.NET 8` や `Windows App SDK` を同梱した自己完結実行ファイルのため、追加ランタイムの手動インストールは不要です（Windows 10 / 11 x64 対応）。
 - 初回起動時に `%LocalAppData%\Essential\app\` へアプリ本体を展開し、スタートメニューショートカットと Windows「設定」＞「アプリ」＞「インストールされているアプリ」へのアンインストール情報を自動登録します。
@@ -25,7 +25,7 @@
 9. **日課**: 繰り返しタスク管理・XP 付与・ホーム残りタスク優先表示
 10. **サブスク管理**: 月末補正付き決済スケジュール管理と固定費集計
 11. **行程表**: 日程作成およびテキスト / PDF / PNG 出力
-12. **オリジナル Gzip**: Rust + `wgpu` コンピュートによる GPU 協調・超高速圧縮／展開と Windows 11 エクスプローラー右クリックメニュー連携
+12. **オリジナル Gzip**: Rust + `wgpu` コンピュートによる GPU 協調・超高速圧縮／展開（Windows Defender AMSI 並列マルウェアスキャン・WinZip AES-256 暗号化/復号・Mark of the Web 継承・非管理者設計対応）および Windows 11 エクスプローラー右クリックメニュー連携
 
 ## ソースからのビルド・パッケージング
 ```powershell
@@ -35,4 +35,4 @@
 # リリース用単一 EXE・配布 ZIP・SHA256SUMS.txt の一括生成
 .\scripts\Build-ReleasePackage.ps1
 ```
-生成先: `dist\Essential-0.1.0-win-x64.exe` / `dist\Essential-0.1.0-win-x64.zip` / `dist\SHA256SUMS.txt`
+生成先: `dist\Essential-0.1.1-win-x64.exe` / `dist\Essential-0.1.1-win-x64.zip` / `dist\SHA256SUMS.txt`

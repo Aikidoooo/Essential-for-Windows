@@ -11,7 +11,9 @@
 pub mod cga1;
 pub mod gpu;
 pub mod scheduler;
+pub mod security;
 pub mod zip_archive;
+pub mod zip_crypto;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -23,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 pub use cga1::{CgaError, CgaInspectSummary, CgaLimits, DEFAULT_NOMINAL_CHUNK_LEN};
 pub use gpu::{GpuProbeInfo, probe_gpu_info};
+pub use security::UnpackSecurityOptions;
 pub use zip_archive::ZipInspectSummary;
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -109,6 +112,7 @@ pub struct EncodeOptions {
     pub nominal_chunk_len: u32,
     pub gpu_chunk_threshold: Option<usize>,
     pub total_bytes_hint: Option<u64>,
+    pub password: Option<String>,
 }
 
 impl Default for EncodeOptions {
@@ -118,6 +122,7 @@ impl Default for EncodeOptions {
             nominal_chunk_len: DEFAULT_NOMINAL_CHUNK_LEN,
             gpu_chunk_threshold: None,
             total_bytes_hint: None,
+            password: None,
         }
     }
 }
@@ -193,6 +198,9 @@ pub enum GzipError {
     Cancelled,
     OutputExists(String),
     InvalidArgument(String),
+    MalwareDetected(String),
+    PasswordRequired(String),
+    InvalidPassword(String),
 }
 
 impl std::fmt::Display for GzipError {
@@ -206,6 +214,9 @@ impl std::fmt::Display for GzipError {
             Self::Cancelled => write!(f, "処理がキャンセルされました"),
             Self::OutputExists(m) => write!(f, "出力先が既に存在します: {m}"),
             Self::InvalidArgument(m) => write!(f, "引数エラー: {m}"),
+            Self::MalwareDetected(m) => write!(f, "マルウェア検知: {m}"),
+            Self::PasswordRequired(m) => write!(f, "パスワードが必要です: {m}"),
+            Self::InvalidPassword(m) => write!(f, "パスワード不一致: {m}"),
         }
     }
 }
@@ -379,6 +390,11 @@ pub fn pack_paths(
 
     let stats = match format {
         ArchiveFormat::Cga => {
+            if options.password.as_deref().is_some_and(|p| !p.is_empty()) {
+                return Err(GzipError::InvalidArgument(
+                    "AES-256 パスワード暗号化は標準 ZIP 形式でご利用ください".into(),
+                ));
+            }
             if input_paths.len() != 1 || !input_paths[0].is_file() {
                 return Err(GzipError::InvalidArgument(
                     "CGA1 形式は単一ファイルの入力に対応しています（複数ファイルやフォルダは ZIP 形式を使用してください）".into(),
@@ -397,9 +413,14 @@ pub fn pack_paths(
             cga1::inspect_stream(&mut { verify_file }, CgaLimits::default())?;
             res
         }
-        ArchiveFormat::Zip => {
-            zip_archive::pack_zip_paths(input_paths, &temp_guard.path, options.backend, cancel, on_progress)?
-        }
+        ArchiveFormat::Zip => zip_archive::pack_zip_paths_with_password(
+            input_paths,
+            &temp_guard.path,
+            options.backend,
+            options.password.as_deref().filter(|p| !p.is_empty()),
+            cancel,
+            on_progress,
+        )?,
     };
 
     publish_temp_file_no_overwrite(&temp_guard.path, output_path)?;
@@ -437,12 +458,33 @@ pub fn detect_archive_format(path: &Path) -> Result<ArchiveFormat, GzipError> {
     )))
 }
 
-/// 単一または複数アーカイブを 1 つの出力先へ展開する（二重ネスト防止スマートフラット化対応）。
+/// 単一または複数アーカイブを 1 つの出力先へ展開する（既定で Windows Defender スキャン＋MoTW 継承有効）。
 pub fn unpack_paths(
     input_paths: &[PathBuf],
     output_path: &Path,
     backend: BackendMode,
     limits: GzipLimits,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<ProcessStats, GzipError> {
+    unpack_paths_with_options(
+        input_paths,
+        output_path,
+        backend,
+        limits,
+        &UnpackSecurityOptions::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+/// セキュリティオプション（パスワード・Defender AMSI スキャン・MoTW 継承）指定で展開する。
+pub fn unpack_paths_with_options(
+    input_paths: &[PathBuf],
+    output_path: &Path,
+    backend: BackendMode,
+    limits: GzipLimits,
+    security: &UnpackSecurityOptions,
     cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(ProgressEvent),
 ) -> Result<ProcessStats, GzipError> {
@@ -463,6 +505,11 @@ pub fn unpack_paths(
     if input_paths.len() == 1 && detect_archive_format(&input_paths[0])? == ArchiveFormat::Cga {
         let input_path = &input_paths[0];
         let in_len = fs::metadata(input_path)?.len();
+        let motw = if security.inherit_motw {
+            security::read_mark_of_the_web(input_path)
+        } else {
+            None
+        };
         let mut temp_guard = TempFileGuard::new(parent_dir, "essential_unpack")?;
         let src = BufReader::new(File::open(input_path)?);
         let mut dst = BufWriter::new(File::create(&temp_guard.path)?);
@@ -477,6 +524,17 @@ pub fn unpack_paths(
         )?;
         dst.flush()?;
         drop(dst);
+
+        if security.scan_malware {
+            let label = output_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unpacked.bin");
+            security::scan_file_with_defender(&temp_guard.path, label)?;
+        }
+        if let Some(ref m) = motw {
+            security::apply_mark_of_the_web(&temp_guard.path, Some(m));
+        }
 
         publish_temp_file_no_overwrite(&temp_guard.path, output_path)?;
         temp_guard.disarm();
@@ -513,6 +571,11 @@ pub fn unpack_paths(
         }
         let fmt = detect_archive_format(archive_path)?;
         let this_in_len = fs::metadata(archive_path)?.len();
+        let motw = if security.inherit_motw {
+            security::read_mark_of_the_web(archive_path)
+        } else {
+            None
+        };
 
         match fmt {
             ArchiveFormat::Cga => {
@@ -537,6 +600,13 @@ pub fn unpack_paths(
                     },
                 )?;
                 dst.flush()?;
+                drop(dst);
+                if security.scan_malware {
+                    security::scan_file_with_defender(&dst_file, &raw_name)?;
+                }
+                if let Some(ref m) = motw {
+                    security::apply_mark_of_the_web(&dst_file, Some(m));
+                }
                 agg_input_bytes += st.input_bytes;
                 agg_output_bytes += st.output_bytes;
                 agg_chunks += st.chunk_count;
@@ -550,10 +620,13 @@ pub fn unpack_paths(
             }
             ArchiveFormat::Zip => {
                 let mut sub_stage = TempDirGuard::new(parent_dir, &format!("essential_zip_sub_{idx}"))?;
-                let st = zip_archive::unpack_zip_to_dir(
+                let st = zip_archive::unpack_zip_to_dir_secure(
                     archive_path,
                     &sub_stage.path,
                     limits,
+                    security,
+                    motw.as_deref(),
+                    cancel,
                     |ev| {
                         let ratio = if ev.total_bytes > 0 {
                             (ev.read_bytes as f64 / ev.total_bytes as f64).clamp(0.0, 1.0)
@@ -781,12 +854,26 @@ pub fn verify_path(
     backend: BackendMode,
     limits: GzipLimits,
 ) -> Result<ProcessStats, GzipError> {
+    verify_path_with_password(input_path, backend, limits, None)
+}
+
+/// パスワード指定可能な実データ完全性検証 (`verify`)。
+pub fn verify_path_with_password(
+    input_path: &Path,
+    backend: BackendMode,
+    limits: GzipLimits,
+    password: Option<&str>,
+) -> Result<ProcessStats, GzipError> {
     match detect_archive_format(input_path)? {
         ArchiveFormat::Cga => {
             let src = BufReader::new(File::open(input_path)?);
             verify(src, backend, limits)
         }
-        ArchiveFormat::Zip => zip_archive::verify_zip_path(input_path, limits),
+        ArchiveFormat::Zip => zip_archive::verify_zip_path_with_password(
+            input_path,
+            limits,
+            password.filter(|p| !p.is_empty()),
+        ),
     }
 }
 

@@ -1,9 +1,9 @@
-//! 標準 ZIP (Store / Deflate / ZIP64) の超高速・高安定並列作成・展開・検査・検証モジュール。
+//! 標準 ZIP (Store / Deflate / WinZip AES-256 AE-2 / ZIP64) の超高速・高安全並列作成・展開・検査・検証モジュール。
 //! - flate2 (`zlib-rs` SIMD) + rayon によるチャンク分割並列 Deflate / ファイル・チャンク並列 Inflate
 //! - Read / Compress / Write 3段階パイプラインオーバーラップによる I/O・CPU 同時稼働
-//! - Central Directory プライベート Extra Field (`0xE547`) を用いた安全検証付き単一ファイル並列展開
-//!   （非対応ZIP・破損・不一致時は標準シングルスレッド展開へ自動フォールバックし失敗率 0 を維持）
-//! - 4点サンプリング非圧縮判定による高速 `Stored` バイパス
+//! - WinZip AES-256 (AE-2: PBKDF2-HMAC-SHA1 + 並列 AES-256-CTR + HMAC-SHA1-80) 暗号化・復号（7-Zip 完全互換）
+//! - Windows Defender AMSI インライン並列スキャン＋脅威検知時の即時中断・ステージング破棄
+//! - Mark of the Web (`:Zone.Identifier`) 継承（ローカルファイル時は追加コストゼロ）
 //! - Zip Slip 厳格防御（絶対パス、ドライブ名、UNC、`..`、NUL、Windows 予約名、シンボリックリンク拒否）
 
 use std::collections::{HashMap, HashSet};
@@ -21,6 +21,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use zip::{CompressionMethod, ZipArchive};
 
+use crate::gzip_engine::security::{
+    self, AMSI_FULL_SCAN_LIMIT_BYTES, AMSI_HEAD_SCAN_BYTES, AMSI_TAIL_SCAN_BYTES,
+    ThreadAmsiScanner, UnpackSecurityOptions,
+};
+use crate::gzip_engine::zip_crypto::{
+    self, WinZipAes256StreamEncryptor, WinZipAesInfo, ZIP_METHOD_WINZIP_AES,
+};
 use crate::gzip_engine::{BackendMode, GzipError, GzipLimits, ProcessStats, ProgressEvent};
 
 /// 並列 Deflate / 展開インデックスのチャンクサイズ（2 MiB）。
@@ -70,6 +77,8 @@ pub struct ZipInspectSummary {
     pub declared_uncompressed_bytes: u64,
     pub directory_count: usize,
     pub file_count: usize,
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +109,7 @@ struct CdRecord {
     archive_name: String,
     is_dir: bool,
     method: u16,
+    aes_actual_method: Option<u16>,
     dos_time: u16,
     dos_date: u16,
     crc32: u32,
@@ -125,6 +135,7 @@ enum PreparedFilePayload {
     ReadyEntry {
         archive_name: String,
         method: u16,
+        aes_actual_method: Option<u16>,
         dos_time: u16,
         dos_date: u16,
         crc32: u32,
@@ -161,20 +172,34 @@ enum PackWorkUnit {
 }
 
 struct UnpackJob {
+    archive_name: String,
     dest: PathBuf,
     size: u64,
     compressed_size: u64,
     crc32: u32,
     method: CompressionMethod,
+    aes_info: Option<WinZipAesInfo>,
     data_start: u64,
     chunk_metas: Option<Vec<ChunkMetaEntry>>,
 }
 
-/// 単一または複数のファイル・ディレクトリを 1 つの標準 ZIP (Store / Deflate / ZIP64) として超高速並列書き出しする。
+/// 単一または複数のファイル・ディレクトリを 1 つの標準 ZIP として並列書き出しする（パスワードなし）。
 pub fn pack_zip_paths(
     input_paths: &[PathBuf],
     temp_out_path: &Path,
     backend: BackendMode,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<ProcessStats, GzipError> {
+    pack_zip_paths_with_password(input_paths, temp_out_path, backend, None, cancel, on_progress)
+}
+
+/// 単一または複数のファイル・ディレクトリを標準 ZIP (任意で WinZip AES-256 AE-2 暗号化) として超高速並列書き出しする。
+pub fn pack_zip_paths_with_password(
+    input_paths: &[PathBuf],
+    temp_out_path: &Path,
+    backend: BackendMode,
+    password: Option<&str>,
     cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(ProgressEvent),
 ) -> Result<ProcessStats, GzipError> {
@@ -193,6 +218,7 @@ pub fn pack_zip_paths(
         }
     }
 
+    let pw_bytes: Option<&[u8]> = password.filter(|p| !p.is_empty()).map(|p| p.as_bytes());
     let t0 = Instant::now();
     let (entries, total_planned_bytes) = collect_planned_entries(input_paths, cancel)?;
     let work_units = group_entries_into_work_units(entries);
@@ -200,18 +226,23 @@ pub fn pack_zip_paths(
     let out_file = File::create(temp_out_path)?;
     let mut writer = RawZipWriter::new(BufWriter::with_capacity(ZIP_WRITE_BUF_BYTES, out_file));
 
+    let phase_label = if pw_bytes.is_some() {
+        "ZIP AES-256 並列暗号化中"
+    } else {
+        "ZIP 並列圧縮中"
+    };
+
     on_progress(ProgressEvent {
         read_bytes: 0,
         committed_bytes: 0,
         total_bytes: total_planned_bytes.max(1),
-        phase: "ZIP 並列圧縮中",
+        phase: phase_label,
     });
 
     let mut total_input = 0u64;
     let mut entry_count = 0u64;
     let mut last_crc = 0u32;
 
-    // 準備＆圧縮パイプライン（先読みスレッドで最大2ユニット先まで並列圧縮し、ライターが遅延ゼロで順次書き出す）
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<PreparedFilePayload>, GzipError>>(2);
 
     std::thread::scope(|scope| {
@@ -223,7 +254,7 @@ pub fn pack_zip_paths(
                     let _ = tx_worker.send(Err(GzipError::Cancelled));
                     return;
                 }
-                let res = prepare_work_unit(unit, cancel);
+                let res = prepare_work_unit(unit, pw_bytes, cancel);
                 let is_err = res.is_err();
                 if tx_worker.send(res).is_err() || is_err {
                     return;
@@ -253,6 +284,7 @@ pub fn pack_zip_paths(
                     PreparedFilePayload::ReadyEntry {
                         archive_name,
                         method,
+                        aes_actual_method,
                         dos_time,
                         dos_date,
                         crc32,
@@ -266,6 +298,7 @@ pub fn pack_zip_paths(
                         writer.write_known_entry(
                             &archive_name,
                             method,
+                            aes_actual_method,
                             dos_time,
                             dos_date,
                             crc32,
@@ -281,7 +314,7 @@ pub fn pack_zip_paths(
                             read_bytes: total_input,
                             committed_bytes: total_input,
                             total_bytes: total_planned_bytes.max(total_input).max(1),
-                            phase: "ZIP 並列圧縮中",
+                            phase: phase_label,
                         });
                     }
                     PreparedFilePayload::LargeStreamingFile {
@@ -299,6 +332,7 @@ pub fn pack_zip_paths(
                             dos_time,
                             dos_date,
                             force_store,
+                            pw_bytes,
                             &mut writer,
                             total_input,
                             total_planned_bytes,
@@ -339,10 +373,22 @@ pub fn pack_zip_paths(
     };
 
     Ok(ProcessStats {
-        format: "ZIP".into(),
+        format: if pw_bytes.is_some() {
+            "ZIP(AES-256)".into()
+        } else {
+            "ZIP".into()
+        },
         backend_requested: backend.as_str().into(),
-        backend_used: "cpu(zip-pipeline-zlib-rs)".into(),
-        adapter_name: "CPU Pipeline zlib-rs / ZIP64".into(),
+        backend_used: if pw_bytes.is_some() {
+            "cpu(zip-aes256-pipeline-zlib-rs)".into()
+        } else {
+            "cpu(zip-pipeline-zlib-rs)".into()
+        },
+        adapter_name: if pw_bytes.is_some() {
+            "CPU Pipeline AES-256 / zlib-rs / ZIP64".into()
+        } else {
+            "CPU Pipeline zlib-rs / ZIP64".into()
+        },
         adapter_backend: "Cpu".into(),
         input_bytes: total_input,
         output_bytes,
@@ -438,8 +484,62 @@ fn group_entries_into_work_units(entries: Vec<PlannedEntry>) -> Vec<PackWorkUnit
     units
 }
 
+fn finalize_entry_with_optional_aes(
+    archive_name: String,
+    actual_method: u16,
+    dos_time: u16,
+    dos_date: u16,
+    crc32: u32,
+    uncompressed_size: u64,
+    plain_payload_chunks: Vec<Vec<u8>>,
+    chunk_metas: Option<Vec<ChunkMetaEntry>>,
+    password: Option<&[u8]>,
+) -> Result<PreparedFilePayload, GzipError> {
+    if let Some(pw) = password {
+        let (hdr, enc_chunks, auth) =
+            zip_crypto::encrypt_winzip_aes256_chunks(pw, plain_payload_chunks)?;
+        let mut all_chunks = Vec::with_capacity(enc_chunks.len() + 2);
+        let mut comp_total = (hdr.len() + auth.len()) as u64;
+        all_chunks.push(hdr.to_vec());
+        for c in enc_chunks {
+            comp_total += c.len() as u64;
+            all_chunks.push(c);
+        }
+        all_chunks.push(auth.to_vec());
+
+        // WinZip AE-2 仕様: CRC-32 フィールドは 0 にし、HMAC-SHA1-80 で完全性を検証する
+        Ok(PreparedFilePayload::ReadyEntry {
+            archive_name,
+            method: ZIP_METHOD_WINZIP_AES,
+            aes_actual_method: Some(actual_method),
+            dos_time,
+            dos_date,
+            crc32: 0,
+            compressed_size: comp_total,
+            uncompressed_size,
+            payload_chunks: all_chunks,
+            chunk_metas,
+        })
+    } else {
+        let comp_total: u64 = plain_payload_chunks.iter().map(|c| c.len() as u64).sum();
+        Ok(PreparedFilePayload::ReadyEntry {
+            archive_name,
+            method: actual_method,
+            aes_actual_method: None,
+            dos_time,
+            dos_date,
+            crc32,
+            compressed_size: comp_total,
+            uncompressed_size,
+            payload_chunks: plain_payload_chunks,
+            chunk_metas,
+        })
+    }
+}
+
 fn prepare_work_unit(
     unit: &PackWorkUnit,
+    password: Option<&[u8]>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PreparedFilePayload>, GzipError> {
     match unit {
@@ -460,49 +560,52 @@ fn prepare_work_unit(
                         return Err(GzipError::Cancelled);
                     }
                     let data = fs::read(fs_path)?;
-                    let crc32 = crc32fast::hash(&data);
+                    let len = data.len() as u64;
+                    let crc32 = if password.is_some() {
+                        0
+                    } else {
+                        crc32fast::hash(&data)
+                    };
                     if *force_store || data.is_empty() {
-                        let len = data.len() as u64;
-                        return Ok(PreparedFilePayload::ReadyEntry {
-                            archive_name: archive_name.clone(),
-                            method: 0,
-                            dos_time: *dos_time,
-                            dos_date: *dos_date,
+                        return finalize_entry_with_optional_aes(
+                            archive_name.clone(),
+                            0,
+                            *dos_time,
+                            *dos_date,
                             crc32,
-                            compressed_size: len,
-                            uncompressed_size: len,
-                            payload_chunks: vec![data],
-                            chunk_metas: None,
-                        });
+                            len,
+                            vec![data],
+                            None,
+                            password,
+                        );
                     }
                     let compressed = compress_deflate_chunk(&data, DEFAULT_DEFLATE_LEVEL, true)?;
                     if (compressed.len() as u64) * INCOMPRESSIBLE_THRESHOLD_DEN
-                        >= (data.len() as u64) * INCOMPRESSIBLE_THRESHOLD_NUM
+                        >= len * INCOMPRESSIBLE_THRESHOLD_NUM
                     {
-                        let len = data.len() as u64;
-                        Ok(PreparedFilePayload::ReadyEntry {
-                            archive_name: archive_name.clone(),
-                            method: 0,
-                            dos_time: *dos_time,
-                            dos_date: *dos_date,
+                        finalize_entry_with_optional_aes(
+                            archive_name.clone(),
+                            0,
+                            *dos_time,
+                            *dos_date,
                             crc32,
-                            compressed_size: len,
-                            uncompressed_size: len,
-                            payload_chunks: vec![data],
-                            chunk_metas: None,
-                        })
+                            len,
+                            vec![data],
+                            None,
+                            password,
+                        )
                     } else {
-                        Ok(PreparedFilePayload::ReadyEntry {
-                            archive_name: archive_name.clone(),
-                            method: 8,
-                            dos_time: *dos_time,
-                            dos_date: *dos_date,
+                        finalize_entry_with_optional_aes(
+                            archive_name.clone(),
+                            8,
+                            *dos_time,
+                            *dos_date,
                             crc32,
-                            compressed_size: compressed.len() as u64,
-                            uncompressed_size: data.len() as u64,
-                            payload_chunks: vec![compressed],
-                            chunk_metas: None,
-                        })
+                            len,
+                            vec![compressed],
+                            None,
+                            password,
+                        )
                     }
                 })
                 .collect();
@@ -533,23 +636,26 @@ fn prepare_work_unit(
             }
 
             let mut file = File::open(fs_path)?;
-            // 拡張子または4地点プローブで既圧縮データと判定された場合は Deflate を完全バイパスして Stored 化
             let store_mode = *force_store || probe_file_incompressible(&mut file, *size)?;
             if store_mode {
                 let raw = read_file_parallel_or_buf(&mut file, *size)?;
-                let crc = parallel_crc32(&raw);
                 let actual_len = raw.len() as u64;
-                return Ok(vec![PreparedFilePayload::ReadyEntry {
-                    archive_name: archive_name.clone(),
-                    method: 0,
-                    dos_time: *dos_time,
-                    dos_date: *dos_date,
-                    crc32: crc,
-                    compressed_size: actual_len,
-                    uncompressed_size: actual_len,
-                    payload_chunks: vec![raw],
-                    chunk_metas: None,
-                }]);
+                let crc = if password.is_some() {
+                    0
+                } else {
+                    parallel_crc32(&raw)
+                };
+                return Ok(vec![finalize_entry_with_optional_aes(
+                    archive_name.clone(),
+                    0,
+                    *dos_time,
+                    *dos_date,
+                    crc,
+                    actual_len,
+                    vec![raw],
+                    None,
+                    password,
+                )?]);
             }
 
             let raw = read_file_parallel_or_buf(&mut file, *size)?;
@@ -558,8 +664,8 @@ fn prepare_work_unit(
             }
             let actual_len = raw.len() as u64;
             let total_chunks = raw.len().div_ceil(PARALLEL_CHUNK_BYTES);
+            let need_crc = password.is_none();
 
-            // 同一 CPU コア上で L2/L3 キャッシュを活用し CRC-32 と Deflate を連続実行
             let compressed_chunks: Vec<Result<CompressedChunk, GzipError>> = raw
                 .par_chunks(PARALLEL_CHUNK_BYTES)
                 .enumerate()
@@ -569,7 +675,9 @@ fn prepare_work_unit(
                     }
                     let is_last = idx + 1 == total_chunks;
                     let mut h = CrcHasher::new();
-                    h.update(chunk);
+                    if need_crc {
+                        h.update(chunk);
+                    }
                     let bytes = compress_deflate_chunk(chunk, DEFAULT_DEFLATE_LEVEL, is_last)?;
                     Ok(CompressedChunk {
                         bytes,
@@ -586,44 +694,46 @@ fn prepare_work_unit(
             for c_res in compressed_chunks {
                 let c = c_res?;
                 comp_total += c.bytes.len() as u64;
-                combined_crc.combine(&c.crc_hasher);
+                if need_crc {
+                    combined_crc.combine(&c.crc_hasher);
+                }
                 metas.push(ChunkMetaEntry {
                     comp_len: c.bytes.len() as u32,
                     uncomp_len: c.raw_len as u32,
                 });
                 chunk_slices.push(c.bytes);
             }
-            let final_crc = combined_crc.finalize();
+            let final_crc = if need_crc { combined_crc.finalize() } else { 0 };
 
             if comp_total * INCOMPRESSIBLE_THRESHOLD_DEN >= actual_len * INCOMPRESSIBLE_THRESHOLD_NUM {
-                Ok(vec![PreparedFilePayload::ReadyEntry {
-                    archive_name: archive_name.clone(),
-                    method: 0,
-                    dos_time: *dos_time,
-                    dos_date: *dos_date,
-                    crc32: final_crc,
-                    compressed_size: actual_len,
-                    uncompressed_size: actual_len,
-                    payload_chunks: vec![raw],
-                    chunk_metas: None,
-                }])
+                Ok(vec![finalize_entry_with_optional_aes(
+                    archive_name.clone(),
+                    0,
+                    *dos_time,
+                    *dos_date,
+                    final_crc,
+                    actual_len,
+                    vec![raw],
+                    None,
+                    password,
+                )?])
             } else {
                 let chunk_metas = if metas.len() >= 2 && can_encode_chunk_index(metas.len()) {
                     Some(metas)
                 } else {
                     None
                 };
-                Ok(vec![PreparedFilePayload::ReadyEntry {
-                    archive_name: archive_name.clone(),
-                    method: 8,
-                    dos_time: *dos_time,
-                    dos_date: *dos_date,
-                    crc32: final_crc,
-                    compressed_size: comp_total,
-                    uncompressed_size: actual_len,
-                    payload_chunks: chunk_slices,
+                Ok(vec![finalize_entry_with_optional_aes(
+                    archive_name.clone(),
+                    8,
+                    *dos_time,
+                    *dos_date,
+                    final_crc,
+                    actual_len,
+                    chunk_slices,
                     chunk_metas,
-                }])
+                    password,
+                )?])
             }
         }
     }
@@ -690,6 +800,7 @@ fn write_streaming_huge_file<W: Write + Seek>(
     dos_time: u16,
     dos_date: u16,
     force_store: bool,
+    password: Option<&[u8]>,
     writer: &mut RawZipWriter<W>,
     base_bytes: u64,
     total_planned_bytes: u64,
@@ -698,10 +809,34 @@ fn write_streaming_huge_file<W: Write + Seek>(
 ) -> Result<(u64, u32), GzipError> {
     let mut file = File::open(fs_path)?;
     let store_mode = force_store || probe_file_incompressible(&mut file, file_size)?;
+    let actual_method: u16 = if store_mode { 0 } else { 8 };
+    let (zip_method, aes_actual) = if password.is_some() {
+        (ZIP_METHOD_WINZIP_AES, Some(actual_method))
+    } else {
+        (actual_method, None)
+    };
+    let mut aes_enc = match password {
+        Some(pw) => Some(WinZipAes256StreamEncryptor::new(pw)?),
+        None => None,
+    };
+
+    let patch_handle = writer.begin_streaming_entry(
+        archive_name,
+        zip_method,
+        aes_actual,
+        dos_time,
+        dos_date,
+        file_size,
+    )?;
+
+    let mut written_comp_bytes = 0u64;
+    if let Some(ref enc) = aes_enc {
+        let hdr = enc.header();
+        writer.write_payload_bytes(hdr)?;
+        written_comp_bytes += hdr.len() as u64;
+    }
 
     if store_mode {
-        let patch_handle =
-            writer.begin_streaming_entry(archive_name, 0, dos_time, dos_date, file_size)?;
         let mut buf = vec![0u8; STORE_COPY_CHUNK_BYTES];
         let mut read_so_far = 0u64;
         let mut hasher = CrcHasher::new();
@@ -713,8 +848,13 @@ fn write_streaming_huge_file<W: Write + Seek>(
             if n == 0 {
                 break;
             }
-            hasher.update(&buf[..n]);
+            if let Some(ref mut enc) = aes_enc {
+                enc.encrypt_in_place(&mut buf[..n]);
+            } else {
+                hasher.update(&buf[..n]);
+            }
             writer.write_payload_bytes(&buf[..n])?;
+            written_comp_bytes += n as u64;
             read_so_far += n as u64;
             on_progress(ProgressEvent {
                 read_bytes: base_bytes + read_so_far,
@@ -723,18 +863,24 @@ fn write_streaming_huge_file<W: Write + Seek>(
                 phase: "ZIP 並列圧縮中",
             });
         }
-        let final_crc = hasher.finalize();
-        writer.finish_streaming_entry(patch_handle, final_crc, read_so_far, read_so_far, None)?;
+        let final_crc = if let Some(enc) = aes_enc {
+            let auth = enc.finalize_auth_code();
+            writer.write_payload_bytes(&auth)?;
+            written_comp_bytes += auth.len() as u64;
+            0
+        } else {
+            hasher.finalize()
+        };
+        writer.finish_streaming_entry(patch_handle, final_crc, written_comp_bytes, read_so_far, None)?;
         return Ok((read_so_far, final_crc));
     }
 
-    let patch_handle = writer.begin_streaming_entry(archive_name, 8, dos_time, dos_date, file_size)?;
     let window_bytes = PARALLEL_CHUNK_BYTES * STREAM_WINDOW_CHUNKS;
     let mut read_buf = vec![0u8; window_bytes];
     let mut read_so_far = 0u64;
-    let mut comp_total = 0u64;
     let mut combined_crc = CrcHasher::new();
     let mut metas = Vec::new();
+    let need_crc = aes_enc.is_none();
 
     while read_so_far < file_size {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -760,7 +906,9 @@ fn write_streaming_huge_file<W: Write + Seek>(
                 }
                 let is_last = is_final_window && (idx + 1 == win_chunks);
                 let mut h = CrcHasher::new();
-                h.update(chunk);
+                if need_crc {
+                    h.update(chunk);
+                }
                 let bytes = compress_deflate_chunk(chunk, DEFAULT_DEFLATE_LEVEL, is_last)?;
                 Ok(CompressedChunk {
                     bytes,
@@ -771,13 +919,18 @@ fn write_streaming_huge_file<W: Write + Seek>(
             .collect();
 
         for c_res in compressed_chunks {
-            let c = c_res?;
-            comp_total += c.bytes.len() as u64;
-            combined_crc.combine(&c.crc_hasher);
+            let mut c = c_res?;
+            if need_crc {
+                combined_crc.combine(&c.crc_hasher);
+            }
             metas.push(ChunkMetaEntry {
                 comp_len: c.bytes.len() as u32,
                 uncomp_len: c.raw_len as u32,
             });
+            if let Some(ref mut enc) = aes_enc {
+                enc.encrypt_in_place(&mut c.bytes);
+            }
+            written_comp_bytes += c.bytes.len() as u64;
             writer.write_payload_bytes(&c.bytes)?;
         }
 
@@ -789,13 +942,26 @@ fn write_streaming_huge_file<W: Write + Seek>(
         });
     }
 
-    let final_crc = combined_crc.finalize();
+    let final_crc = if let Some(enc) = aes_enc {
+        let auth = enc.finalize_auth_code();
+        writer.write_payload_bytes(&auth)?;
+        written_comp_bytes += auth.len() as u64;
+        0
+    } else {
+        combined_crc.finalize()
+    };
     let chunk_metas = if metas.len() >= 2 && can_encode_chunk_index(metas.len()) {
         Some(metas)
     } else {
         None
     };
-    writer.finish_streaming_entry(patch_handle, final_crc, comp_total, read_so_far, chunk_metas)?;
+    writer.finish_streaming_entry(
+        patch_handle,
+        final_crc,
+        written_comp_bytes,
+        read_so_far,
+        chunk_metas,
+    )?;
     Ok((read_so_far, final_crc))
 }
 
@@ -988,7 +1154,6 @@ fn compress_deflate_chunk(
             }
             in_pos = new_in;
         }
-        // バイト境界に整列した終端マーカー (00 00 FF FF) を確実に出力
         loop {
             if out.capacity() - out.len() < 256 {
                 out.reserve(4096);
@@ -1075,7 +1240,6 @@ fn decompress_deflate_chunk(
 
 fn can_encode_chunk_index(chunk_count: usize) -> bool {
     let payload_len = 8usize.saturating_add(chunk_count.saturating_mul(8));
-    // Central Directory Extra 領域上限 (ZIP64 最大 28B との合算を考慮して 60 KiB 以内)
     payload_len <= 60 * 1024
 }
 
@@ -1188,6 +1352,7 @@ fn unix_secs_to_dos(secs: i64) -> (u16, u16) {
 struct StreamingPatchHandle {
     archive_name: String,
     method: u16,
+    aes_actual_method: Option<u16>,
     dos_time: u16,
     dos_date: u16,
     local_header_offset: u64,
@@ -1196,7 +1361,7 @@ struct StreamingPatchHandle {
     force_zip64: bool,
 }
 
-/// ZIP64 対応のシングルパス高速ストリーミング ZIP ライタ。
+/// ZIP64・WinZip AES-256 対応のシングルパス高速ストリーミング ZIP ライタ。
 struct RawZipWriter<W: Write + Seek> {
     inner: W,
     written: u64,
@@ -1244,6 +1409,7 @@ impl<W: Write + Seek> RawZipWriter<W> {
             archive_name: archive_name.to_string(),
             is_dir: true,
             method: 0,
+            aes_actual_method: None,
             dos_time,
             dos_date,
             crc32: 0,
@@ -1261,6 +1427,7 @@ impl<W: Write + Seek> RawZipWriter<W> {
         &mut self,
         archive_name: &str,
         method: u16,
+        aes_actual_method: Option<u16>,
         dos_time: u16,
         dos_date: u16,
         crc32: u32,
@@ -1275,19 +1442,37 @@ impl<W: Write + Seek> RawZipWriter<W> {
             .map_err(|_| GzipError::InvalidArgument("ZIP エントリ名が長すぎます".into()))?;
         let need_zip64_sizes =
             compressed_size >= u32::MAX as u64 || uncompressed_size >= u32::MAX as u64;
-        let version_needed: u16 = if need_zip64_sizes {
+        let version_needed: u16 = if aes_actual_method.is_some() {
+            51
+        } else if need_zip64_sizes {
             45
         } else if method == 8 {
             20
         } else {
             10
         };
-        let extra_len: u16 = if need_zip64_sizes { 20 } else { 0 };
+        let flags: u16 = if aes_actual_method.is_some() {
+            0x0801 // UTF-8 + Encrypted
+        } else {
+            0x0800
+        };
+
+        let mut extra_buf = Vec::with_capacity(32);
+        if need_zip64_sizes {
+            extra_buf.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra_buf.extend_from_slice(&16u16.to_le_bytes());
+            extra_buf.extend_from_slice(&uncompressed_size.to_le_bytes());
+            extra_buf.extend_from_slice(&compressed_size.to_le_bytes());
+        }
+        if let Some(actual) = aes_actual_method {
+            zip_crypto::append_winzip_aes256_extra(&mut extra_buf, actual);
+        }
+        let extra_len = extra_buf.len() as u16;
 
         let mut hdr = [0u8; 30];
         hdr[0..4].copy_from_slice(&0x0403_4B50u32.to_le_bytes());
         hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
-        hdr[6..8].copy_from_slice(&0x0800u16.to_le_bytes());
+        hdr[6..8].copy_from_slice(&flags.to_le_bytes());
         hdr[8..10].copy_from_slice(&method.to_le_bytes());
         hdr[10..12].copy_from_slice(&dos_time.to_le_bytes());
         hdr[12..14].copy_from_slice(&dos_date.to_le_bytes());
@@ -1308,14 +1493,8 @@ impl<W: Write + Seek> RawZipWriter<W> {
         hdr[28..30].copy_from_slice(&extra_len.to_le_bytes());
         self.write_bytes(&hdr)?;
         self.write_bytes(name_bytes)?;
-
-        if need_zip64_sizes {
-            let mut z64 = [0u8; 20];
-            z64[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
-            z64[2..4].copy_from_slice(&16u16.to_le_bytes());
-            z64[4..12].copy_from_slice(&uncompressed_size.to_le_bytes());
-            z64[12..20].copy_from_slice(&compressed_size.to_le_bytes());
-            self.write_bytes(&z64)?;
+        if !extra_buf.is_empty() {
+            self.write_bytes(&extra_buf)?;
         }
 
         for slice in payload_slices {
@@ -1326,6 +1505,7 @@ impl<W: Write + Seek> RawZipWriter<W> {
             archive_name: archive_name.to_string(),
             is_dir: false,
             method,
+            aes_actual_method,
             dos_time,
             dos_date,
             crc32,
@@ -1338,10 +1518,12 @@ impl<W: Write + Seek> RawZipWriter<W> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn begin_streaming_entry(
         &mut self,
         archive_name: &str,
         method: u16,
+        aes_actual_method: Option<u16>,
         dos_time: u16,
         dos_date: u16,
         planned_size: u64,
@@ -1351,19 +1533,40 @@ impl<W: Write + Seek> RawZipWriter<W> {
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| GzipError::InvalidArgument("ZIP エントリ名が長すぎます".into()))?;
         let force_zip64 = planned_size >= (u32::MAX as u64).saturating_sub(1024 * 1024);
-        let version_needed: u16 = if force_zip64 {
+        let version_needed: u16 = if aes_actual_method.is_some() {
+            51
+        } else if force_zip64 {
             45
         } else if method == 8 {
             20
         } else {
             10
         };
-        let extra_len: u16 = if force_zip64 { 20 } else { 0 };
+        let flags: u16 = if aes_actual_method.is_some() {
+            0x0801
+        } else {
+            0x0800
+        };
+
+        let mut extra_buf = Vec::with_capacity(32);
+        let zip64_rel_offset = if force_zip64 {
+            extra_buf.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra_buf.extend_from_slice(&16u16.to_le_bytes());
+            extra_buf.extend_from_slice(&0u64.to_le_bytes());
+            extra_buf.extend_from_slice(&0u64.to_le_bytes());
+            Some(4u64)
+        } else {
+            None
+        };
+        if let Some(actual) = aes_actual_method {
+            zip_crypto::append_winzip_aes256_extra(&mut extra_buf, actual);
+        }
+        let extra_len = extra_buf.len() as u16;
 
         let mut hdr = [0u8; 30];
         hdr[0..4].copy_from_slice(&0x0403_4B50u32.to_le_bytes());
         hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
-        hdr[6..8].copy_from_slice(&0x0800u16.to_le_bytes());
+        hdr[6..8].copy_from_slice(&flags.to_le_bytes());
         hdr[8..10].copy_from_slice(&method.to_le_bytes());
         hdr[10..12].copy_from_slice(&dos_time.to_le_bytes());
         hdr[12..14].copy_from_slice(&dos_date.to_le_bytes());
@@ -1376,26 +1579,20 @@ impl<W: Write + Seek> RawZipWriter<W> {
 
         self.write_bytes(&hdr)?;
         self.write_bytes(name_bytes)?;
-
-        let zip64_extra_patch_offset = if force_zip64 {
-            let off = self.written + 4;
-            let mut z64 = [0u8; 20];
-            z64[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
-            z64[2..4].copy_from_slice(&16u16.to_le_bytes());
-            self.write_bytes(&z64)?;
-            Some(off)
-        } else {
-            None
-        };
+        let extra_start = self.written;
+        if !extra_buf.is_empty() {
+            self.write_bytes(&extra_buf)?;
+        }
 
         Ok(StreamingPatchHandle {
             archive_name: archive_name.to_string(),
             method,
+            aes_actual_method,
             dos_time,
             dos_date,
             local_header_offset,
             crc_patch_offset: local_header_offset + 14,
-            zip64_extra_patch_offset,
+            zip64_extra_patch_offset: zip64_rel_offset.map(|r| extra_start + r),
             force_zip64,
         })
     }
@@ -1443,6 +1640,7 @@ impl<W: Write + Seek> RawZipWriter<W> {
             archive_name: handle.archive_name,
             is_dir: false,
             method: handle.method,
+            aes_actual_method: handle.aes_actual_method,
             dos_time: handle.dos_time,
             dos_date: handle.dos_date,
             crc32,
@@ -1484,6 +1682,9 @@ impl<W: Write + Seek> RawZipWriter<W> {
                 extra_buf.extend_from_slice(&(z64_payload.len() as u16).to_le_bytes());
                 extra_buf.extend_from_slice(&z64_payload);
             }
+            if let Some(actual) = rec.aes_actual_method {
+                zip_crypto::append_winzip_aes256_extra(&mut extra_buf, actual);
+            }
             if let Some(ref metas) = rec.chunk_metas
                 && extra_buf.len() + 8 + metas.len() * 8 <= u16::MAX as usize
             {
@@ -1491,12 +1692,19 @@ impl<W: Write + Seek> RawZipWriter<W> {
             }
 
             let extra_len = extra_buf.len() as u16;
-            let version_needed: u16 = if need_any_z64 {
+            let version_needed: u16 = if rec.aes_actual_method.is_some() {
+                51
+            } else if need_any_z64 {
                 45
             } else if rec.method == 8 {
                 20
             } else {
                 10
+            };
+            let flags: u16 = if rec.aes_actual_method.is_some() {
+                0x0801
+            } else {
+                0x0800
             };
             let version_made_by: u16 = (0u16 << 8) | version_needed.max(20);
             let ext_attr: u32 = if rec.is_dir { 0x10 } else { 0x20 };
@@ -1505,7 +1713,7 @@ impl<W: Write + Seek> RawZipWriter<W> {
             cd[0..4].copy_from_slice(&0x0201_4B50u32.to_le_bytes());
             cd[4..6].copy_from_slice(&version_made_by.to_le_bytes());
             cd[6..8].copy_from_slice(&version_needed.to_le_bytes());
-            cd[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+            cd[8..10].copy_from_slice(&flags.to_le_bytes());
             cd[10..12].copy_from_slice(&rec.method.to_le_bytes());
             cd[12..14].copy_from_slice(&rec.dos_time.to_le_bytes());
             cd[14..16].copy_from_slice(&rec.dos_date.to_le_bytes());
@@ -1703,11 +1911,39 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     )
 }
 
-/// 標準 ZIP アーカイブを超高速・高安全に並列展開＆CRC-32 検証する。
+/// 標準 ZIP アーカイブを既定のセキュリティ設定（Defender スキャン＋MoTW 継承）で並列展開する。
 pub fn unpack_zip_to_dir(
     zip_path: &Path,
     staging_dir: &Path,
     limits: GzipLimits,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<ProcessStats, GzipError> {
+    let sec = UnpackSecurityOptions::default();
+    let motw = if sec.inherit_motw {
+        security::read_mark_of_the_web(zip_path)
+    } else {
+        None
+    };
+    unpack_zip_to_dir_secure(
+        zip_path,
+        staging_dir,
+        limits,
+        &sec,
+        motw.as_deref(),
+        None,
+        on_progress,
+    )
+}
+
+/// 標準 / WinZip AES-256 暗号化 ZIP アーカイブを超高速並列展開・Defender AMSI スキャン・MoTW 継承する。
+#[allow(clippy::too_many_arguments)]
+pub fn unpack_zip_to_dir_secure(
+    zip_path: &Path,
+    staging_dir: &Path,
+    limits: GzipLimits,
+    security: &UnpackSecurityOptions,
+    motw: Option<&[u8]>,
+    external_cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(ProgressEvent),
 ) -> Result<ProcessStats, GzipError> {
     let t0 = Instant::now();
@@ -1724,12 +1960,19 @@ pub fn unpack_zip_to_dir(
         )));
     }
 
+    let password_bytes = security
+        .password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| p.as_bytes());
+
     let mut total_uncompressed = 0u64;
     let mut seen_paths = HashSet::<String>::new();
     let mut dir_targets = HashSet::<PathBuf>::new();
     let mut jobs = Vec::new();
     let mut last_crc = 0u32;
     let mut can_parallel = true;
+    let mut has_encrypted = false;
 
     for idx in 0..entry_total_count {
         let entry = archive
@@ -1770,25 +2013,58 @@ pub fn unpack_zip_to_dir(
                 dir_targets.insert(parent.to_path_buf());
             }
             let method = entry.compression();
-            if !matches!(method, CompressionMethod::Stored | CompressionMethod::Deflated) {
+            let mut aes_info = None;
+
+            if entry.encrypted() {
+                has_encrypted = true;
+                let parsed = read_winzip_aes_from_central_header(zip_path, entry.central_header_start())?;
+                if let Some(parsed_aes) = parsed {
+                    if password_bytes.is_none() {
+                        return Err(GzipError::PasswordRequired(
+                            "この ZIP は AES-256 で暗号化されています。パスワードを入力してください。".into(),
+                        ));
+                    }
+                    if !matches!(parsed_aes.actual_method, 0 | 8) {
+                        return Err(GzipError::UnsupportedFormat(format!(
+                            "AES 暗号化内の未対応圧縮方式です: method={}",
+                            parsed_aes.actual_method
+                        )));
+                    }
+                    aes_info = Some(parsed_aes);
+                } else {
+                    return Err(GzipError::UnsupportedFormat(
+                        "旧式の非安全な ZipCrypto 暗号化は未対応です（AES-256 暗号化 ZIP を使用してください）".into(),
+                    ));
+                }
+            } else if !matches!(method, CompressionMethod::Stored | CompressionMethod::Deflated) {
                 can_parallel = false;
             }
-            let chunk_metas = if method == CompressionMethod::Deflated {
-                parse_chunk_index_from_extra(
-                    entry.extra_data(),
-                    entry.compressed_size(),
-                    declared,
-                )
+
+            let chunk_metas = if let Some(info) = aes_info {
+                if info.actual_method == 8 {
+                    let overhead = info.salt_len().unwrap_or(16)
+                        + zip_crypto::PWD_VERIFY_LEN
+                        + zip_crypto::AUTH_CODE_LEN;
+                    let inner_comp = entry.compressed_size().saturating_sub(overhead as u64);
+                    parse_chunk_index_from_extra(entry.extra_data(), inner_comp, declared)
+                } else {
+                    None
+                }
+            } else if method == CompressionMethod::Deflated {
+                parse_chunk_index_from_extra(entry.extra_data(), entry.compressed_size(), declared)
             } else {
                 None
             };
+
             last_crc = entry.crc32();
             jobs.push(UnpackJob {
+                archive_name: entry.name().to_string(),
                 dest,
                 size: declared,
                 compressed_size: entry.compressed_size(),
                 crc32: entry.crc32(),
                 method,
+                aes_info,
                 data_start: entry.data_start(),
                 chunk_metas,
             });
@@ -1804,6 +2080,9 @@ pub fn unpack_zip_to_dir(
         drop(jobs);
         let mut unpacked_so_far = 0u64;
         for idx in 0..entry_total_count {
+            if external_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(GzipError::Cancelled);
+            }
             let mut entry = archive
                 .by_index(idx)
                 .map_err(|e| GzipError::Corrupted(format!("ZIP エントリ読込エラー: {e}")))?;
@@ -1816,12 +2095,17 @@ pub fn unpack_zip_to_dir(
             let mut out = BufWriter::with_capacity(ZIP_IO_BUF_BYTES, File::create(&dest)?);
             let actual = copy_checked(&mut entry, &mut out, limits.max_total_uncompressed)?;
             out.flush()?;
+            drop(out);
             if actual != declared {
                 return Err(GzipError::Corrupted(format!(
                     "ZIP エントリ展開長が宣言と一致しません ({actual} != {declared}): {}",
                     entry.name()
                 )));
             }
+            if security.scan_malware {
+                security::scan_file_with_defender(&dest, entry.name())?;
+            }
+            security::apply_mark_of_the_web(&dest, motw);
             unpacked_so_far += actual;
             last_crc = entry.crc32();
             on_progress(ProgressEvent {
@@ -1834,25 +2118,24 @@ pub fn unpack_zip_to_dir(
     } else if !jobs.is_empty() {
         drop(archive);
 
-        // チャンクインデックス付き巨大 Deflate ファイル群と、それ以外の単一ストリームファイル群へ分類
+        // 非暗号化かつチャンクインデックス付き大ファイル群と、通常/AES 並列ジョブ群へ分類
         let mut chunked_jobs = Vec::new();
         let mut single_jobs = Vec::new();
         for job in jobs {
-            if job.chunk_metas.is_some() {
+            if job.aes_info.is_none() && job.chunk_metas.is_some() {
                 chunked_jobs.push(job);
             } else {
                 single_jobs.push(job);
             }
         }
 
-        // Deflate 重いジョブと大きいジョブを優先着手順に並べる
         single_jobs.sort_unstable_by(|a, b| {
-            let wa = if a.method == CompressionMethod::Deflated {
+            let wa = if a.method == CompressionMethod::Deflated || a.aes_info.is_some() {
                 a.size.saturating_mul(3)
             } else {
                 a.size
             };
-            let wb = if b.method == CompressionMethod::Deflated {
+            let wb = if b.method == CompressionMethod::Deflated || b.aes_info.is_some() {
                 b.size.saturating_mul(3)
             } else {
                 b.size
@@ -1865,12 +2148,19 @@ pub fn unpack_zip_to_dir(
         let cancel_on_err = AtomicBool::new(false);
         let first_err: Mutex<Option<GzipError>> = Mutex::new(None);
         let max_total = limits.max_total_uncompressed;
+        let scan_enabled = security.scan_malware;
+
+        let phase_label = if has_encrypted {
+            "ZIP AES-256 復号・検証中"
+        } else {
+            "ZIP 並列展開・スキャン中"
+        };
 
         on_progress(ProgressEvent {
             read_bytes: 0,
             committed_bytes: 0,
             total_bytes: total_uncompressed.max(1),
-            phase: "ZIP 並列展開中",
+            phase: phase_label,
         });
 
         std::thread::scope(|scope| {
@@ -1880,7 +2170,6 @@ pub fn unpack_zip_to_dir(
             let err_ref = &first_err;
 
             scope.spawn(move || {
-                // 1) 全チャンクインデックス付き大ファイル＋非チャンク単一ジョブを並行処理する
                 rayon::join(
                     || {
                         if chunked_jobs.is_empty() {
@@ -1890,8 +2179,11 @@ pub fn unpack_zip_to_dir(
                             zip_path,
                             &chunked_jobs,
                             max_total,
+                            scan_enabled,
+                            motw,
                             done_ref,
                             cancel_ref,
+                            external_cancel,
                         ) {
                             cancel_ref.store(true, Ordering::Relaxed);
                             if let Ok(mut guard) = err_ref.lock()
@@ -1905,16 +2197,26 @@ pub fn unpack_zip_to_dir(
                         if single_jobs.is_empty() {
                             return;
                         }
-                        // スレッド単位で File::open(zip_path) と 4 MiB I/O バッファを使い回し、CreateFile オーバーヘッドを最小化
                         single_jobs.par_iter().for_each_init(
-                            || ReusableUnpackCtx::new(zip_path),
+                            || ReusableUnpackCtx::new(zip_path, scan_enabled),
                             |ctx_res, job| {
-                                if cancel_ref.load(Ordering::Relaxed) {
+                                if cancel_ref.load(Ordering::Relaxed)
+                                    || external_cancel
+                                        .is_some_and(|c| c.load(Ordering::Relaxed))
+                                {
                                     return;
                                 }
                                 let res = match ctx_res {
                                     Ok(ctx) => extract_single_job_reusable(
-                                        ctx, job, max_total, done_ref, cancel_ref,
+                                        ctx,
+                                        job,
+                                        password_bytes,
+                                        max_total,
+                                        scan_enabled,
+                                        motw,
+                                        done_ref,
+                                        cancel_ref,
+                                        external_cancel,
                                     ),
                                     Err(e) => Err(GzipError::Io(e.to_string())),
                                 };
@@ -1934,19 +2236,25 @@ pub fn unpack_zip_to_dir(
             });
 
             while !worker_done.load(Ordering::Acquire) {
+                if external_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    cancel_on_err.store(true, Ordering::Relaxed);
+                }
                 std::thread::sleep(Duration::from_millis(35));
                 let cur = done_bytes.load(Ordering::Relaxed);
                 on_progress(ProgressEvent {
                     read_bytes: cur,
                     committed_bytes: cur,
                     total_bytes: total_uncompressed.max(cur).max(1),
-                    phase: "ZIP 並列展開中",
+                    phase: phase_label,
                 });
             }
         });
 
         if let Some(err) = first_err.into_inner().ok().flatten() {
             return Err(err);
+        }
+        if external_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(GzipError::Cancelled);
         }
 
         on_progress(ProgressEvent {
@@ -1965,10 +2273,22 @@ pub fn unpack_zip_to_dir(
     };
 
     Ok(ProcessStats {
-        format: "ZIP".into(),
+        format: if has_encrypted {
+            "ZIP(AES-256)".into()
+        } else {
+            "ZIP".into()
+        },
         backend_requested: "cpu".into(),
-        backend_used: "cpu(zip-pipeline-zlib-rs)".into(),
-        adapter_name: "CPU Pipeline zlib-rs / ZIP64".into(),
+        backend_used: if has_encrypted {
+            "cpu(zip-aes256-pipeline-zlib-rs)".into()
+        } else {
+            "cpu(zip-pipeline-zlib-rs)".into()
+        },
+        adapter_name: if has_encrypted {
+            "CPU Pipeline AES-256 / zlib-rs / ZIP64".into()
+        } else {
+            "CPU Pipeline zlib-rs / ZIP64".into()
+        },
         adapter_backend: "Cpu".into(),
         input_bytes,
         output_bytes: total_uncompressed,
@@ -1995,6 +2315,40 @@ pub fn unpack_zip_to_dir(
     })
 }
 
+/// Central Directory の生ヘッダから WinZip AES (Method 99 + 0x9901) メタデータを直接読み取る。
+fn read_winzip_aes_from_central_header(
+    zip_path: &Path,
+    central_header_start: u64,
+) -> Result<Option<WinZipAesInfo>, GzipError> {
+    let mut f = File::open(zip_path)?;
+    f.seek(SeekFrom::Start(central_header_start))?;
+    let mut cd = [0u8; 46];
+    f.read_exact(&mut cd)
+        .map_err(|e| GzipError::Corrupted(format!("Central Directory 読込エラー: {e}")))?;
+    if &cd[0..4] != &0x0201_4B50u32.to_le_bytes() {
+        return Ok(None);
+    }
+    let raw_method = u16::from_le_bytes([cd[10], cd[11]]);
+    if raw_method != ZIP_METHOD_WINZIP_AES {
+        return Ok(None);
+    }
+    let name_len = u16::from_le_bytes([cd[28], cd[29]]) as u64;
+    let extra_len = u16::from_le_bytes([cd[30], cd[31]]) as usize;
+    if extra_len == 0 {
+        return Ok(None);
+    }
+    f.seek(SeekFrom::Current(name_len as i64))?;
+    let mut extra = vec![0u8; extra_len];
+    f.read_exact(&mut extra)
+        .map_err(|e| GzipError::Corrupted(format!("Central Directory Extra 読込エラー: {e}")))?;
+    Ok(zip_crypto::parse_winzip_aes_extra(Some(&extra)))
+}
+
+#[allow(deprecated)]
+fn is_winzip_aes_method(method: CompressionMethod) -> bool {
+    matches!(method, CompressionMethod::Unsupported(ZIP_METHOD_WINZIP_AES))
+}
+
 struct ChunkWorkItem {
     file_idx: usize,
     chunk_idx: usize,
@@ -2011,14 +2365,18 @@ struct DecodedChunkPayload {
     crc_hasher: CrcHasher,
 }
 
-/// チャンクインデックス付き複数大ファイルを全スレッド並列展開し、即座に順次書き出し＋CRC 結合検証する。
-/// 万が一チャンク並列展開で不一致が出たファイルは標準シングルスレッドパスへ安全フォールバックする。
+/// チャンクインデックス付き複数大ファイルを全スレッド並列展開し、インライン AMSI スキャン＋順次書出＋MoTW 継承する。
+/// チャンク構造不一致時のみ標準シングルスレッドパスへフォールバックし、マルウェア検知時は即時中断する。
+#[allow(clippy::too_many_arguments)]
 fn extract_chunked_jobs_parallel(
     zip_path: &Path,
     jobs: &[UnpackJob],
     max_total: u64,
+    scan_malware: bool,
+    motw: Option<&[u8]>,
     done_bytes: &AtomicU64,
     cancel_flag: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
 ) -> Result<(), GzipError> {
     let mut work_items = Vec::new();
     for (file_idx, job) in jobs.iter().enumerate() {
@@ -2039,7 +2397,6 @@ fn extract_chunked_jobs_parallel(
         }
     }
 
-    // 同時メモリ保持を抑えつつ高速に全チャンクをデコードするため、並列デコードしながらファイルへ書き込む
     struct FileWriteState {
         next_chunk: usize,
         total_chunks: usize,
@@ -2068,35 +2425,78 @@ fn extract_chunked_jobs_parallel(
 
     let (tx, rx) = mpsc::channel::<Result<DecodedChunkPayload, (usize, GzipError)>>();
     let fallback_files: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let fatal_err: Mutex<Option<GzipError>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         let items_ref = &work_items;
         let fb_ref = &fallback_files;
+        let fatal_ref = &fatal_err;
         let tx_worker = tx;
 
         scope.spawn(move || {
             let tx_ref = &tx_worker;
             items_ref.par_iter().for_each_init(
-                || (File::open(zip_path), Vec::<u8>::with_capacity(PARALLEL_CHUNK_BYTES + 4096)),
-                |(file_res, comp_buf), item| {
-                    if cancel_flag.load(Ordering::Relaxed) {
+                || {
+                    (
+                        File::open(zip_path),
+                        Vec::<u8>::with_capacity(PARALLEL_CHUNK_BYTES + 4096),
+                        ThreadAmsiScanner::new(scan_malware),
+                    )
+                },
+                |(file_res, comp_buf, amsi), item| {
+                    if cancel_flag.load(Ordering::Relaxed)
+                        || external_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
                         return;
                     }
                     let Ok(f) = file_res else {
-                        let _ = tx_ref.send(Err((item.file_idx, GzipError::Io("ZIP 再オープン失敗".into()))));
+                        let _ = tx_ref.send(Err((
+                            item.file_idx,
+                            GzipError::Io("ZIP 再オープン失敗".into()),
+                        )));
                         return;
                     };
                     if f.seek(SeekFrom::Start(item.comp_offset)).is_err() {
-                        let _ = tx_ref.send(Err((item.file_idx, GzipError::Io("ZIP シーク失敗".into()))));
+                        let _ = tx_ref.send(Err((
+                            item.file_idx,
+                            GzipError::Io("ZIP シーク失敗".into()),
+                        )));
                         return;
                     }
                     comp_buf.resize(item.comp_len as usize, 0);
                     if f.read_exact(comp_buf).is_err() {
-                        let _ = tx_ref.send(Err((item.file_idx, GzipError::Corrupted("ZIP 読込失敗".into()))));
+                        let _ = tx_ref.send(Err((
+                            item.file_idx,
+                            GzipError::Corrupted("ZIP 読込失敗".into()),
+                        )));
                         return;
                     }
                     match decompress_deflate_chunk(comp_buf, item.uncomp_len as usize, item.is_last) {
                         Ok(decoded) => {
+                            // 展開済みホットバッファを展開スレッドと並列に Windows Defender AMSI で即座にスキャン
+                            if scan_malware {
+                                let name = &jobs[item.file_idx].archive_name;
+                                let scan_res = if item.chunk_idx == 0 {
+                                    let head_len = decoded.len().min(AMSI_HEAD_SCAN_BYTES);
+                                    amsi.scan_buffer(name, &decoded[..head_len])
+                                } else if item.is_last {
+                                    let tail_start =
+                                        decoded.len().saturating_sub(AMSI_TAIL_SCAN_BYTES);
+                                    amsi.scan_buffer(name, &decoded[tail_start..])
+                                } else {
+                                    Ok(())
+                                };
+                                if let Err(malware_err) = scan_res {
+                                    cancel_flag.store(true, Ordering::Relaxed);
+                                    if let Ok(mut g) = fatal_ref.lock()
+                                        && g.is_none()
+                                    {
+                                        *g = Some(malware_err);
+                                    }
+                                    return;
+                                }
+                            }
+
                             let mut h = CrcHasher::new();
                             h.update(&decoded);
                             done_bytes.fetch_add(decoded.len() as u64, Ordering::Relaxed);
@@ -2125,6 +2525,9 @@ fn extract_chunked_jobs_parallel(
 
         let mut rx_failed: HashSet<usize> = HashSet::new();
         for msg in rx {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
             match msg {
                 Ok(chunk) => {
                     if rx_failed.contains(&chunk.file_idx) {
@@ -2154,6 +2557,15 @@ fn extract_chunked_jobs_parallel(
         Ok::<(), GzipError>(())
     })?;
 
+    if let Some(err) = fatal_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    if cancel_flag.load(Ordering::Relaxed)
+        || external_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Err(GzipError::Cancelled);
+    }
+
     let fb_list = fallback_files
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
@@ -2163,20 +2575,40 @@ fn extract_chunked_jobs_parallel(
         let job = &jobs[idx];
         if fb_set.contains(&idx) || st.next_chunk != st.total_chunks {
             drop(st.writer);
-            // チャンク並列が一致しなかった場合は、同一ファイルに対して標準シングルスレッド展開を安全実行
-            let mut ctx = ReusableUnpackCtx::new(zip_path)?;
+            let mut ctx = ReusableUnpackCtx::new(zip_path, scan_malware)?;
             let fallback_done = AtomicU64::new(0);
-            extract_single_job_reusable(&mut ctx, job, max_total, &fallback_done, cancel_flag)?;
+            extract_single_job_reusable(
+                &mut ctx,
+                job,
+                None,
+                max_total,
+                scan_malware,
+                motw,
+                &fallback_done,
+                cancel_flag,
+                external_cancel,
+            )?;
             continue;
         }
         st.writer.flush()?;
         if st.written_bytes != job.size {
             drop(st.writer);
-            let mut ctx = ReusableUnpackCtx::new(zip_path)?;
+            let mut ctx = ReusableUnpackCtx::new(zip_path, scan_malware)?;
             let fallback_done = AtomicU64::new(0);
-            extract_single_job_reusable(&mut ctx, job, max_total, &fallback_done, cancel_flag)?;
+            extract_single_job_reusable(
+                &mut ctx,
+                job,
+                None,
+                max_total,
+                scan_malware,
+                motw,
+                &fallback_done,
+                cancel_flag,
+                external_cancel,
+            )?;
             continue;
         }
+        drop(st.writer);
         let crc = st.combined_crc.finalize();
         if crc != job.crc32 {
             return Err(GzipError::Corrupted(format!(
@@ -2186,6 +2618,7 @@ fn extract_chunked_jobs_parallel(
                 job.dest.display()
             )));
         }
+        security::apply_mark_of_the_web(&job.dest, motw);
     }
 
     Ok(())
@@ -2194,25 +2627,282 @@ fn extract_chunked_jobs_parallel(
 struct ReusableUnpackCtx {
     zip_file: File,
     io_buf: Vec<u8>,
+    amsi: ThreadAmsiScanner,
 }
 
 impl ReusableUnpackCtx {
-    fn new(zip_path: &Path) -> Result<Self, GzipError> {
+    fn new(zip_path: &Path, scan_malware: bool) -> Result<Self, GzipError> {
         Ok(Self {
             zip_file: File::open(zip_path)?,
             io_buf: vec![0u8; STORE_COPY_CHUNK_BYTES],
+            amsi: ThreadAmsiScanner::new(scan_malware),
         })
     }
 }
 
+/// ストリーム展開中にディスク再読込ゼロで AMSI 用バッファ（全量 <= 2 MiB、または先頭 256 KiB + 末尾 64 KiB）を収集する。
+struct InlineScanCollector {
+    enabled: bool,
+    full_mode: bool,
+    head_or_full: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+impl InlineScanCollector {
+    fn new(enabled: bool, declared_size: u64) -> Self {
+        if !enabled || declared_size == 0 {
+            return Self {
+                enabled: false,
+                full_mode: false,
+                head_or_full: Vec::new(),
+                tail: Vec::new(),
+            };
+        }
+        let full_mode = declared_size <= AMSI_FULL_SCAN_LIMIT_BYTES as u64;
+        Self {
+            enabled: true,
+            full_mode,
+            head_or_full: Vec::with_capacity(if full_mode {
+                declared_size as usize
+            } else {
+                AMSI_HEAD_SCAN_BYTES
+            }),
+            tail: if full_mode {
+                Vec::new()
+            } else {
+                Vec::with_capacity(AMSI_TAIL_SCAN_BYTES)
+            },
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        if !self.enabled || chunk.is_empty() {
+            return;
+        }
+        if self.full_mode {
+            if self.head_or_full.len() + chunk.len() <= AMSI_FULL_SCAN_LIMIT_BYTES {
+                self.head_or_full.extend_from_slice(chunk);
+            } else {
+                // 宣言値偽装などで 2 MiB を超えた場合は安全に head+tail モードへ移行
+                self.full_mode = false;
+                self.head_or_full.truncate(AMSI_HEAD_SCAN_BYTES);
+                self.feed_tail(chunk);
+            }
+        } else {
+            if self.head_or_full.len() < AMSI_HEAD_SCAN_BYTES {
+                let need = AMSI_HEAD_SCAN_BYTES - self.head_or_full.len();
+                let take = need.min(chunk.len());
+                self.head_or_full.extend_from_slice(&chunk[..take]);
+            }
+            self.feed_tail(chunk);
+        }
+    }
+
+    fn feed_tail(&mut self, chunk: &[u8]) {
+        if chunk.len() >= AMSI_TAIL_SCAN_BYTES {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - AMSI_TAIL_SCAN_BYTES..]);
+        } else {
+            let overflow = (self.tail.len() + chunk.len()).saturating_sub(AMSI_TAIL_SCAN_BYTES);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+            }
+            self.tail.extend_from_slice(chunk);
+        }
+    }
+
+    fn scan(self, amsi: &ThreadAmsiScanner, content_name: &str) -> Result<(), GzipError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.full_mode {
+            amsi.scan_buffer(content_name, &self.head_or_full)
+        } else {
+            amsi.scan_head_and_tail(content_name, &self.head_or_full, Some(&self.tail))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_single_job_reusable(
     ctx: &mut ReusableUnpackCtx,
     job: &UnpackJob,
+    password: Option<&[u8]>,
     max_total: u64,
+    scan_malware: bool,
+    motw: Option<&[u8]>,
     done_bytes: &AtomicU64,
     cancel_flag: &AtomicBool,
+    external_cancel: Option<&AtomicBool>,
 ) -> Result<(), GzipError> {
+    if cancel_flag.load(Ordering::Relaxed)
+        || external_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Err(GzipError::Cancelled);
+    }
+
     ctx.zip_file.seek(SeekFrom::Start(job.data_start))?;
+
+    // WinZip AES (AE-1 / AE-2, AES-128 / 192 / 256) の高速並列復号パス
+    if let Some(aes_info) = job.aes_info {
+        let pw = password.ok_or_else(|| {
+            GzipError::PasswordRequired(
+                "暗号化アーカイブを展開するにはパスワードが必要です。".into(),
+            )
+        })?;
+        let comp_len = usize::try_from(job.compressed_size)
+            .map_err(|_| GzipError::LimitExceeded("暗号化エントリ長が上限を超えました".into()))?;
+        let mut raw_payload = vec![0u8; comp_len];
+        ctx.zip_file
+            .read_exact(&mut raw_payload)
+            .map_err(|e| GzipError::Corrupted(format!("AES エントリ読込エラー: {e}")))?;
+
+        let (plain_start, plain_end) =
+            zip_crypto::decrypt_winzip_aes_payload(pw, aes_info, &mut raw_payload)?;
+        let decrypted_stream = &raw_payload[plain_start..plain_end];
+
+        let out_file = File::create(&job.dest)?;
+        if job.size >= 64 * 1024 {
+            let _ = out_file.set_len(job.size);
+        }
+        let mut out_writer = BufWriter::with_capacity(ZIP_IO_BUF_BYTES, out_file);
+        let mut hasher = CrcHasher::new();
+        let mut collector = InlineScanCollector::new(scan_malware, job.size);
+        let mut actual_size = 0u64;
+
+        match aes_info.actual_method {
+            0 => {
+                actual_size = decrypted_stream.len() as u64;
+                if actual_size > job.size || actual_size > max_total {
+                    return Err(GzipError::Corrupted(
+                        "復号後の展開長が宣言値または上限を超えました".into(),
+                    ));
+                }
+                if aes_info.ae_version == 1 {
+                    hasher.update(decrypted_stream);
+                }
+                collector.feed(decrypted_stream);
+                collector.scan(&ctx.amsi, &job.archive_name)?;
+                out_writer.write_all(decrypted_stream)?;
+                done_bytes.fetch_add(actual_size, Ordering::Relaxed);
+            }
+            8 => {
+                if let Some(ref metas) = job.chunk_metas {
+                    // チャンクインデックスがある場合は復号済みメモリ上でそのまま並列 Inflate
+                    let mut ranges = Vec::with_capacity(metas.len());
+                    let mut off = 0usize;
+                    for (i, m) in metas.iter().enumerate() {
+                        let end = off + m.comp_len as usize;
+                        if end > decrypted_stream.len() {
+                            ranges.clear();
+                            break;
+                        }
+                        ranges.push((off, end, m.uncomp_len as usize, i + 1 == metas.len()));
+                        off = end;
+                    }
+                    if !ranges.is_empty() && off == decrypted_stream.len() {
+                        let decoded_parts: Result<Vec<Vec<u8>>, GzipError> = ranges
+                            .par_iter()
+                            .map(|&(s, e, ulen, is_last)| {
+                                decompress_deflate_chunk(&decrypted_stream[s..e], ulen, is_last)
+                            })
+                            .collect();
+                        if let Ok(parts) = decoded_parts {
+                            for p in &parts {
+                                actual_size = actual_size
+                                    .checked_add(p.len() as u64)
+                                    .ok_or_else(|| {
+                                        GzipError::LimitExceeded("展開長オーバーフロー".into())
+                                    })?;
+                                if actual_size > job.size || actual_size > max_total {
+                                    return Err(GzipError::Corrupted(
+                                        "ZIP 展開長が宣言値または上限を超えました".into(),
+                                    ));
+                                }
+                                if aes_info.ae_version == 1 {
+                                    hasher.update(p);
+                                }
+                                collector.feed(p);
+                            }
+                            collector.scan(&ctx.amsi, &job.archive_name)?;
+                            for p in parts {
+                                out_writer.write_all(&p)?;
+                                done_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
+                            }
+                        } else {
+                            // 並列不一致時は標準 DeflateDecoder へフォールバック
+                            actual_size = decode_deflate_slice_to_writer(
+                                decrypted_stream,
+                                job,
+                                aes_info.ae_version == 1,
+                                max_total,
+                                &mut out_writer,
+                                &mut hasher,
+                                &mut collector,
+                                &mut ctx.io_buf,
+                                done_bytes,
+                                cancel_flag,
+                            )?;
+                            collector.scan(&ctx.amsi, &job.archive_name)?;
+                        }
+                    } else {
+                        actual_size = decode_deflate_slice_to_writer(
+                            decrypted_stream,
+                            job,
+                            aes_info.ae_version == 1,
+                            max_total,
+                            &mut out_writer,
+                            &mut hasher,
+                            &mut collector,
+                            &mut ctx.io_buf,
+                            done_bytes,
+                            cancel_flag,
+                        )?;
+                        collector.scan(&ctx.amsi, &job.archive_name)?;
+                    }
+                } else {
+                    actual_size = decode_deflate_slice_to_writer(
+                        decrypted_stream,
+                        job,
+                        aes_info.ae_version == 1,
+                        max_total,
+                        &mut out_writer,
+                        &mut hasher,
+                        &mut collector,
+                        &mut ctx.io_buf,
+                        done_bytes,
+                        cancel_flag,
+                    )?;
+                    collector.scan(&ctx.amsi, &job.archive_name)?;
+                }
+            }
+            _ => {
+                return Err(GzipError::UnsupportedFormat("未対応の AES 内圧縮方式です".into()));
+            }
+        }
+
+        out_writer.flush()?;
+        drop(out_writer);
+        if actual_size != job.size {
+            return Err(GzipError::Corrupted(format!(
+                "AES ZIP エントリ展開長が宣言と一致しません ({actual_size} != {}): {}",
+                job.size,
+                job.dest.display()
+            )));
+        }
+        if aes_info.ae_version == 1 {
+            let crc = hasher.finalize();
+            if crc != job.crc32 {
+                return Err(GzipError::Corrupted(format!(
+                    "AE-1 CRC-32 不一致 (expected={:#010x}, actual={:#010x})",
+                    job.crc32, crc
+                )));
+            }
+        }
+        security::apply_mark_of_the_web(&job.dest, motw);
+        return Ok(());
+    }
 
     let out_file = File::create(&job.dest)?;
     if job.size >= 64 * 1024 {
@@ -2220,13 +2910,16 @@ fn extract_single_job_reusable(
     }
     let mut out_writer = BufWriter::with_capacity(ZIP_IO_BUF_BYTES, out_file);
     let mut hasher = CrcHasher::new();
+    let mut collector = InlineScanCollector::new(scan_malware, job.size);
     let mut actual_size = 0u64;
 
     match job.method {
         CompressionMethod::Stored => {
             let mut remaining = job.compressed_size;
             while remaining > 0 {
-                if cancel_flag.load(Ordering::Relaxed) {
+                if cancel_flag.load(Ordering::Relaxed)
+                    || external_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
                     return Err(GzipError::Cancelled);
                 }
                 let to_read = (remaining as usize).min(ctx.io_buf.len());
@@ -2245,6 +2938,7 @@ fn extract_single_job_reusable(
                     return Err(GzipError::Corrupted("ZIP 展開長が宣言値または上限を超えました".into()));
                 }
                 hasher.update(&ctx.io_buf[..n]);
+                collector.feed(&ctx.io_buf[..n]);
                 out_writer.write_all(&ctx.io_buf[..n])?;
                 done_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
@@ -2254,7 +2948,9 @@ fn extract_single_job_reusable(
             let reader = BufReader::with_capacity(ZIP_IO_BUF_BYTES, limited);
             let mut decoder = DeflateDecoder::new(reader);
             loop {
-                if cancel_flag.load(Ordering::Relaxed) {
+                if cancel_flag.load(Ordering::Relaxed)
+                    || external_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
                     return Err(GzipError::Cancelled);
                 }
                 let n = decoder
@@ -2270,6 +2966,7 @@ fn extract_single_job_reusable(
                     return Err(GzipError::Corrupted("ZIP 展開長が宣言値または上限を超えました".into()));
                 }
                 hasher.update(&ctx.io_buf[..n]);
+                collector.feed(&ctx.io_buf[..n]);
                 out_writer.write_all(&ctx.io_buf[..n])?;
                 done_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
@@ -2280,6 +2977,8 @@ fn extract_single_job_reusable(
     }
 
     out_writer.flush()?;
+    drop(out_writer);
+
     if actual_size != job.size {
         return Err(GzipError::Corrupted(format!(
             "ZIP エントリ展開長が宣言と一致しません ({actual_size} != {}): {}",
@@ -2297,7 +2996,53 @@ fn extract_single_job_reusable(
         )));
     }
 
+    // 展開データの Windows Defender AMSI スキャン＋Mark of the Web 継承
+    collector.scan(&ctx.amsi, &job.archive_name)?;
+    security::apply_mark_of_the_web(&job.dest, motw);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_deflate_slice_to_writer(
+    deflated_bytes: &[u8],
+    job: &UnpackJob,
+    compute_crc: bool,
+    max_total: u64,
+    out_writer: &mut BufWriter<File>,
+    hasher: &mut CrcHasher,
+    collector: &mut InlineScanCollector,
+    io_buf: &mut [u8],
+    done_bytes: &AtomicU64,
+    cancel_flag: &AtomicBool,
+) -> Result<u64, GzipError> {
+    let mut decoder = DeflateDecoder::new(BufReader::new(deflated_bytes));
+    let mut actual = 0u64;
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(GzipError::Cancelled);
+        }
+        let n = decoder
+            .read(io_buf)
+            .map_err(|e| GzipError::Corrupted(format!("AES 内 Deflate 展開エラー: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        actual = actual
+            .checked_add(n as u64)
+            .ok_or_else(|| GzipError::LimitExceeded("展開長オーバーフロー".into()))?;
+        if actual > job.size || actual > max_total {
+            return Err(GzipError::Corrupted(
+                "ZIP 展開長が宣言値または上限を超えました".into(),
+            ));
+        }
+        if compute_crc {
+            hasher.update(&io_buf[..n]);
+        }
+        collector.feed(&io_buf[..n]);
+        out_writer.write_all(&io_buf[..n])?;
+        done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    Ok(actual)
 }
 
 /// ZIP 構造のみを検査する (`inspect` コマンド用)。
@@ -2313,11 +3058,15 @@ pub fn inspect_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ZipInspec
     let mut total = 0u64;
     let mut dirs = 0usize;
     let mut files = 0usize;
+    let mut encrypted = false;
     for idx in 0..archive.len() {
         let entry = archive
             .by_index_raw(idx)
             .map_err(|e| GzipError::Corrupted(format!("ZIP エントリ読込エラー: {e}")))?;
         let (_, is_dir) = validate_safe_zip_relative_path(entry.name())?;
+        if entry.encrypted() || is_winzip_aes_method(entry.compression()) {
+            encrypted = true;
+        }
         if is_dir || entry.is_dir() {
             dirs += 1;
         } else {
@@ -2329,16 +3078,30 @@ pub fn inspect_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ZipInspec
     }
 
     Ok(ZipInspectSummary {
-        format: "ZIP".into(),
+        format: if encrypted {
+            "ZIP(AES-256)".into()
+        } else {
+            "ZIP".into()
+        },
         entry_count: archive.len(),
         declared_uncompressed_bytes: total,
         directory_count: dirs,
         file_count: files,
+        encrypted,
     })
 }
 
 /// ZIP アーカイブを出力ファイルを書かずに並列展開検証する (`verify` コマンド用)。
 pub fn verify_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ProcessStats, GzipError> {
+    verify_zip_path_with_password(zip_path, limits, None)
+}
+
+/// パスワード指定可能な ZIP 並列検証 (`verify` コマンド用)。
+pub fn verify_zip_path_with_password(
+    zip_path: &Path,
+    limits: GzipLimits,
+    password: Option<&str>,
+) -> Result<ProcessStats, GzipError> {
     let t0 = Instant::now();
     let file = File::open(zip_path)?;
     let input_bytes = file.metadata()?.len();
@@ -2350,8 +3113,10 @@ pub fn verify_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ProcessSta
         return Err(GzipError::LimitExceeded("ZIP エントリ数が上限を超過しました".into()));
     }
 
+    let password_bytes = password.filter(|p| !p.is_empty()).map(|p| p.as_bytes());
     let mut total = 0u64;
     let mut can_parallel = true;
+    let mut has_encrypted = false;
     let mut jobs = Vec::new();
     let mut last_crc = 0u32;
 
@@ -2369,7 +3134,20 @@ pub fn verify_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ProcessSta
         }
         if !is_dir && !entry.is_dir() {
             let method = entry.compression();
-            if !matches!(method, CompressionMethod::Stored | CompressionMethod::Deflated) {
+            let mut aes_info = None;
+            if entry.encrypted() {
+                has_encrypted = true;
+                let parsed = read_winzip_aes_from_central_header(zip_path, entry.central_header_start())?
+                    .ok_or_else(|| {
+                        GzipError::UnsupportedFormat("旧式 ZipCrypto は未対応です（AES-256 を使用してください）".into())
+                    })?;
+                if password_bytes.is_none() {
+                    return Err(GzipError::PasswordRequired(
+                        "暗号化 ZIP の検証にはパスワードが必要です。".into(),
+                    ));
+                }
+                aes_info = Some(parsed);
+            } else if !matches!(method, CompressionMethod::Stored | CompressionMethod::Deflated) {
                 can_parallel = false;
             }
             last_crc = entry.crc32();
@@ -2378,6 +3156,7 @@ pub fn verify_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ProcessSta
                 entry.compressed_size(),
                 entry.crc32(),
                 method,
+                aes_info,
                 entry.data_start(),
             ));
         }
@@ -2389,11 +3168,56 @@ pub fn verify_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ProcessSta
         let last_crc_atomic = AtomicU32::new(last_crc);
         jobs.par_iter().try_for_each_init(
             || (File::open(zip_path), vec![0u8; STORE_COPY_CHUNK_BYTES]),
-            |(f_res, buf), &(size, comp_size, expected_crc, method, data_start)| {
+            |(f_res, buf), &(size, comp_size, expected_crc, method, aes_info, data_start)| {
                 let f = f_res.as_mut().map_err(|e| GzipError::Io(e.to_string()))?;
                 f.seek(SeekFrom::Start(data_start))?;
                 let mut hasher = CrcHasher::new();
                 let mut actual = 0u64;
+
+                if let Some(info) = aes_info {
+                    let pw = password_bytes.ok_or_else(|| {
+                        GzipError::PasswordRequired("パスワードが必要です".into())
+                    })?;
+                    let mut raw = vec![0u8; comp_size as usize];
+                    f.read_exact(&mut raw)
+                        .map_err(|e| GzipError::Corrupted(e.to_string()))?;
+                    let (ps, pe) = zip_crypto::decrypt_winzip_aes_payload(pw, info, &mut raw)?;
+                    let decrypted = &raw[ps..pe];
+                    match info.actual_method {
+                        0 => {
+                            actual = decrypted.len() as u64;
+                            if info.ae_version == 1 {
+                                hasher.update(decrypted);
+                            }
+                        }
+                        8 => {
+                            let mut d = DeflateDecoder::new(BufReader::new(decrypted));
+                            loop {
+                                let n = d.read(buf).map_err(|e| GzipError::Corrupted(e.to_string()))?;
+                                if n == 0 {
+                                    break;
+                                }
+                                actual += n as u64;
+                                if info.ae_version == 1 {
+                                    hasher.update(&buf[..n]);
+                                }
+                            }
+                        }
+                        _ => return Err(GzipError::UnsupportedFormat("未対応圧縮方式".into())),
+                    }
+                    if actual != size {
+                        return Err(GzipError::Corrupted("AES ZIP 展開長が一致しません".into()));
+                    }
+                    if info.ae_version == 1 {
+                        let got = hasher.finalize();
+                        if got != expected_crc {
+                            return Err(GzipError::Corrupted("AE-1 CRC-32 が一致しません".into()));
+                        }
+                        last_crc_atomic.store(got, Ordering::Relaxed);
+                    }
+                    return Ok::<(), GzipError>(());
+                }
+
                 match method {
                     CompressionMethod::Stored => {
                         let mut rem = comp_size;
@@ -2464,9 +3288,17 @@ pub fn verify_zip_path(zip_path: &Path, limits: GzipLimits) -> Result<ProcessSta
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(ProcessStats {
-        format: "ZIP".into(),
+        format: if has_encrypted {
+            "ZIP(AES-256)".into()
+        } else {
+            "ZIP".into()
+        },
         backend_requested: "cpu".into(),
-        backend_used: "cpu(zip-pipeline-zlib-rs)".into(),
+        backend_used: if has_encrypted {
+            "cpu(zip-aes256-pipeline-zlib-rs)".into()
+        } else {
+            "cpu(zip-pipeline-zlib-rs)".into()
+        },
         adapter_name: "CPU Pipeline zlib-rs / ZIP64".into(),
         adapter_backend: "Cpu".into(),
         input_bytes,
@@ -2543,13 +3375,11 @@ mod tests {
             part_slices.push(part);
         }
 
-        // 1) 標準シリアルデコーダ検証
         let mut dec = DeflateDecoder::new(BufReader::new(combined_deflate.as_slice()));
         let mut restored_serial = Vec::new();
         dec.read_to_end(&mut restored_serial).expect("連結 Deflate 展開成功");
         assert_eq!(restored_serial, payload);
 
-        // 2) 各チャンク単独デコード検証（中央チャンクが前のチャンク無しで独立復号できること）
         let mut restored_parallel = Vec::new();
         for (idx, part) in part_slices.iter().enumerate() {
             let is_last = idx + 1 == part_slices.len();
@@ -2560,7 +3390,6 @@ mod tests {
         }
         assert_eq!(restored_parallel, payload);
 
-        // 3) Extra Field エンコード／検証ラウンドトリップ
         let mut extra = Vec::new();
         append_chunk_index_extra(&mut extra, &metas);
         let parsed = parse_chunk_index_from_extra(
@@ -2570,7 +3399,6 @@ mod tests {
         )
         .expect("Extra Field チャンクインデックス解析成功");
         assert_eq!(parsed.len(), metas.len());
-        // サイズ不整合時は安全にフォールバック (None) すること
         assert!(
             parse_chunk_index_from_extra(
                 Some(&extra),
@@ -2642,11 +3470,13 @@ mod tests {
             },
         ];
         let job = UnpackJob {
+            archive_name: "payload.bin".into(),
             dest: dest_file.clone(),
             size: raw.size(),
             compressed_size: raw.compressed_size(),
             crc32: raw.crc32(),
             method: raw.compression(),
+            aes_info: None,
             data_start: raw.data_start(),
             chunk_metas: Some(bogus_metas),
         };
@@ -2659,8 +3489,11 @@ mod tests {
             &zip_file,
             &[job],
             GzipLimits::default().max_total_uncompressed,
+            true,
+            None,
             &done,
             &cancel,
+            None,
         )
         .expect("チャンク不一致時は標準展開フォールバックで成功するべき");
 
@@ -2678,7 +3511,6 @@ mod tests {
         let input_dir = temp_dir.join("in");
         fs::create_dir_all(input_dir.join("empty_sub")).unwrap();
 
-        // 0バイト / 1バイト / 境界サイズ / 高エントロピーデータ混在
         fs::write(input_dir.join("zero.bin"), &[]).unwrap();
         fs::write(input_dir.join("one.bin"), &[0x7Au8]).unwrap();
         let mut exact_2m = vec![0x41u8; PARALLEL_CHUNK_BYTES];
@@ -2687,7 +3519,9 @@ mod tests {
         let mut pseudo_rand = vec![0u8; 600 * 1024];
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         for b in &mut pseudo_rand {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             *b = (seed >> 56) as u8;
         }
         fs::write(input_dir.join("random_600k.bin"), &pseudo_rand).unwrap();
@@ -2704,6 +3538,182 @@ mod tests {
             assert_eq!(fs::read(out_dir.join("one.bin")).unwrap(), vec![0x7Au8]);
             assert_eq!(fs::read(out_dir.join("exact_2m.bin")).unwrap(), exact_2m);
             assert_eq!(fs::read(out_dir.join("random_600k.bin")).unwrap(), pseudo_rand);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn aes256_zip_roundtrip_password_rejection_and_motw_inheritance() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "essential_zip_aes256_motw_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let input_dir = temp_dir.join("src");
+        fs::create_dir_all(&input_dir).unwrap();
+
+        let small_txt = b"Essential AES-256 encrypted text payload!";
+        let mut big_bin = vec![0u8; 4 * 1024 * 1024 + 77];
+        for (i, b) in big_bin.iter_mut().enumerate() {
+            *b = ((i / 13) ^ (i & 0xFF)) as u8;
+        }
+        fs::write(input_dir.join("note.txt"), small_txt).unwrap();
+        fs::write(input_dir.join("chunked_big.bin"), &big_bin).unwrap();
+
+        let zip_path = temp_dir.join("secret.zip");
+        pack_zip_paths_with_password(
+            &[input_dir],
+            &zip_path,
+            BackendMode::Auto,
+            Some("MyStrongPass#2026"),
+            None,
+            |_| {},
+        )
+        .unwrap();
+
+        // 検査で暗号化フラグを検出すること
+        let summary = inspect_zip_path(&zip_path, GzipLimits::default()).unwrap();
+        assert!(summary.encrypted);
+
+        // パスワード無しは PasswordRequired、誤パスワードは InvalidPassword
+        let out_missing = temp_dir.join("out_missing");
+        assert!(matches!(
+            unpack_zip_to_dir(&zip_path, &out_missing, GzipLimits::default(), |_| {}),
+            Err(GzipError::PasswordRequired(_))
+        ));
+
+        let out_wrong = temp_dir.join("out_wrong");
+        let wrong_sec = UnpackSecurityOptions {
+            password: Some("WrongPass".into()),
+            scan_malware: true,
+            inherit_motw: true,
+        };
+        assert!(matches!(
+            unpack_zip_to_dir_secure(
+                &zip_path,
+                &out_wrong,
+                GzipLimits::default(),
+                &wrong_sec,
+                None,
+                None,
+                |_| {}
+            ),
+            Err(GzipError::InvalidPassword(_))
+        ));
+
+        // 入力 ZIP へ Mark of the Web を付与し、正しいパスワードで展開して全ファイルへ継承確認
+        let motw_data = b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/secret.zip\r\n";
+        security::apply_mark_of_the_web(&zip_path, Some(motw_data));
+
+        let out_ok = temp_dir.join("out_ok");
+        let ok_sec = UnpackSecurityOptions {
+            password: Some("MyStrongPass#2026".into()),
+            scan_malware: true,
+            inherit_motw: true,
+        };
+        let loaded_motw = security::read_mark_of_the_web(&zip_path);
+        unpack_zip_to_dir_secure(
+            &zip_path,
+            &out_ok,
+            GzipLimits::default(),
+            &ok_sec,
+            loaded_motw.as_deref(),
+            None,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(out_ok.join("note.txt")).unwrap(), small_txt);
+        assert_eq!(fs::read(out_ok.join("chunked_big.bin")).unwrap(), big_bin);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                security::read_mark_of_the_web(&out_ok.join("note.txt")).as_deref(),
+                Some(motw_data.as_slice())
+            );
+            assert_eq!(
+                security::read_mark_of_the_web(&out_ok.join("chunked_big.bin")).as_deref(),
+                Some(motw_data.as_slice())
+            );
+        }
+
+        // verify もパスワード指定で通ること
+        verify_zip_path_with_password(&zip_path, GzipLimits::default(), Some("MyStrongPass#2026"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn defender_amsi_blocks_eicar_inside_encrypted_zip_before_publish() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "essential_zip_eicar_block_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // 実行時のみメモリ上で EICAR 68 バイト標準テスト文字列を構築し、暗号化 ZIP に格納（ディスク上で Defender に消されない）
+        let mut eicar = Vec::with_capacity(68);
+        eicar.extend_from_slice(b"X5O!P%@AP[4\\PZX54(P^)7CC)7}");
+        eicar.push(b'$');
+        eicar.extend_from_slice(b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!");
+        eicar.push(b'$');
+        eicar.extend_from_slice(b"H+H*");
+
+        let zip_path = temp_dir.join("encrypted_eicar.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut writer = RawZipWriter::new(BufWriter::new(f));
+            let (hdr, enc_chunks, auth) =
+                zip_crypto::encrypt_winzip_aes256_chunks(b"testpw", vec![eicar]).unwrap();
+            let mut all = Vec::new();
+            all.push(hdr.as_slice());
+            for c in &enc_chunks {
+                all.push(c.as_slice());
+            }
+            all.push(auth.as_slice());
+            let total_comp: u64 = all.iter().map(|s| s.len() as u64).sum();
+            writer
+                .write_known_entry(
+                    "eicar_test.com",
+                    ZIP_METHOD_WINZIP_AES,
+                    Some(0),
+                    0,
+                    0x0021,
+                    0,
+                    total_comp,
+                    68,
+                    &all,
+                    None,
+                )
+                .unwrap();
+            writer.finish().unwrap().flush().unwrap();
+        }
+
+        let final_out = temp_dir.join("published_dir");
+        let sec = UnpackSecurityOptions {
+            password: Some("testpw".into()),
+            scan_malware: true,
+            inherit_motw: true,
+        };
+        let res = crate::gzip_engine::unpack_paths_with_options(
+            &[zip_path],
+            &final_out,
+            BackendMode::Auto,
+            GzipLimits::default(),
+            &sec,
+            None,
+            |_| {},
+        );
+        // Windows Defender が有効な環境では MalwareDetected でブロックし、出力先ディレクトリを作成しないこと
+        if let Err(GzipError::MalwareDetected(_)) = res {
+            assert!(!final_out.exists(), "脅威検知時は最終出力ディレクトリを残してはならない");
+        } else {
+            panic!("Windows Defender AMSI による EICAR ブロックが期待されましたが結果={res:?}");
         }
 
         let _ = fs::remove_dir_all(&temp_dir);

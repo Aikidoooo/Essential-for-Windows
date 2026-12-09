@@ -1,5 +1,7 @@
 # .NET / Visual Studio / WinUI 3
-bin/
+/bin/
+src/*/bin/
+tests/*/bin/
 obj/
 .vs/
 *.user

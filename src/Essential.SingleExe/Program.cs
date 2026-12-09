@@ -14,7 +14,7 @@ namespace Essential.SingleExe;
 /// </summary>
 internal static class Program
 {
-    private const string DefaultAppVersion = "0.1.0";
+    private const string DefaultAppVersion = "0.1.1";
     private const string MutexName = "Global\\Essential_SingleExe_Bootstrap_v1";
 
     [STAThread]

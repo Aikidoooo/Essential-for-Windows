@@ -59,7 +59,8 @@ public sealed record GzipInspectInfo(
     uint TotalCrc32,
     long EntryCount,
     long DirectoryCount,
-    long FileCount);
+    long FileCount,
+    bool Encrypted = false);
 
 public sealed record GzipBenchmarkResult(
     long SampleBytes,
@@ -109,7 +110,7 @@ public sealed class EssentialGzipEngine
         PackManyAsync([inputPath], outputPath, format, backend, nominalChunkBytes, gpuEnabledInProfile);
 
     /// <summary>
-    /// 複数ファイル・フォルダを 1 つの ZIP または CGA1 へ進捗通知付きで圧縮する。
+    /// 複数ファイル・フォルダを 1 つの ZIP (任意 AES-256 暗号化) または CGA1 へ進捗通知付きで圧縮する。
     /// </summary>
     public Task<GzipProcessStats> PackManyAsync(
         IReadOnlyList<string> inputPaths,
@@ -119,16 +120,18 @@ public sealed class EssentialGzipEngine
         uint nominalChunkBytes = 4 * 1024 * 1024,
         bool gpuEnabledInProfile = true,
         IProgress<GzipProgressUpdate>? progress = null,
-        CancellationToken ct = default) => Task.Run(() =>
+        CancellationToken ct = default,
+        string? password = null) => Task.Run(() =>
     {
         ct.ThrowIfCancellationRequested();
         var effectiveBackend = ResolveEffectiveBackend(backend, gpuEnabledInProfile);
-        if (!EssentialNativeCore.TryGzipPackPathsWithProgress(
+        if (!EssentialNativeCore.TryGzipPackPathsSecure(
             inputPaths,
             outputPath,
             (int)format,
             (int)effectiveBackend,
             nominalChunkBytes,
+            password,
             ct,
             (read, total, _) =>
             {
@@ -154,7 +157,7 @@ public sealed class EssentialGzipEngine
         UnpackManyAsync([inputPath], outputPath, backend, gpuEnabledInProfile);
 
     /// <summary>
-    /// 単一または複数アーカイブを 1 つの出力先へ二重ネストなしで進捗通知付きでまとめて展開する。
+    /// 単一または複数アーカイブを 1 つの出力先へ展開する（既定で Windows Defender スキャン＋MoTW 継承有効）。
     /// </summary>
     public Task<GzipProcessStats> UnpackManyAsync(
         IReadOnlyList<string> inputPaths,
@@ -162,14 +165,20 @@ public sealed class EssentialGzipEngine
         GzipBackendMode backend = GzipBackendMode.Auto,
         bool gpuEnabledInProfile = true,
         IProgress<GzipProgressUpdate>? progress = null,
-        CancellationToken ct = default) => Task.Run(() =>
+        CancellationToken ct = default,
+        string? password = null,
+        bool scanMalware = true,
+        bool inheritMotw = true) => Task.Run(() =>
     {
         ct.ThrowIfCancellationRequested();
         var effectiveBackend = ResolveEffectiveBackend(backend, gpuEnabledInProfile);
-        if (!EssentialNativeCore.TryGzipUnpackPathsWithProgress(
+        if (!EssentialNativeCore.TryGzipUnpackPathsSecure(
             inputPaths,
             outputPath,
             (int)effectiveBackend,
+            password,
+            scanMalware,
+            inheritMotw,
             ct,
             (read, total, _) =>
             {
@@ -202,10 +211,11 @@ public sealed class EssentialGzipEngine
     public Task<GzipProcessStats> VerifyAsync(
         string inputPath,
         GzipBackendMode backend = GzipBackendMode.Auto,
-        bool gpuEnabledInProfile = true) => Task.Run(() =>
+        bool gpuEnabledInProfile = true,
+        string? password = null) => Task.Run(() =>
     {
         var effectiveBackend = ResolveEffectiveBackend(backend, gpuEnabledInProfile);
-        if (!EssentialNativeCore.TryGzipVerifyPath(inputPath, (int)effectiveBackend, out var payload))
+        if (!EssentialNativeCore.TryGzipVerifyPathSecure(inputPath, (int)effectiveBackend, password, out var payload))
         {
             throw new InvalidOperationException(string.IsNullOrWhiteSpace(payload) ? "検証に失敗しました" : payload);
         }
@@ -298,7 +308,8 @@ public sealed class EssentialGzipEngine
             (uint)GetInt64(r, "total_crc32"),
             GetInt64(r, "entry_count"),
             GetInt64(r, "directory_count"),
-            GetInt64(r, "file_count"));
+            GetInt64(r, "file_count"),
+            GetBool(r, "encrypted"));
     }
 
     private static GzipBenchmarkResult ParseBenchmark(string json)

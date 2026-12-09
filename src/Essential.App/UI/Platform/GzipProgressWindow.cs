@@ -16,7 +16,8 @@ public sealed record GzipJobRequest(
     string OutputPath,
     IReadOnlyList<string> InputPaths,
     bool GpuEnabledInProfile,
-    uint ChunkLengthBytes = 4 * 1024 * 1024);
+    uint ChunkLengthBytes = 4 * 1024 * 1024,
+    string? Password = null);
 
 /// <summary>
 /// 圧縮・展開時の進捗ゲージと推定残り時間 (ETA) を表示し、完了後に自動で閉じる専用ウィンドウ。
@@ -25,7 +26,7 @@ public sealed class GzipProgressWindow : Window
 {
     private readonly GzipJobRequest _job;
     private readonly TaskCompletionSource<GzipProcessStats?> _tcs = new();
-    private readonly CancellationTokenSource _cts = new();
+    private CancellationTokenSource _cts = new();
     private readonly Stopwatch _sw = new();
     private readonly DispatcherTimer _uiTimer = new() { Interval = TimeSpan.FromMilliseconds(150) };
 
@@ -36,7 +37,10 @@ public sealed class GzipProgressWindow : Window
     private readonly TextBlock _etaBlock = new() { Text = "残り時間: 計測中...", Style = FluentKit.ResourceStyle("EssentialCardTitleStyle") };
     private readonly TextBlock _throughputBlock = new() { Text = "準備中...", Style = FluentKit.ResourceStyle("EssentialMutedCaptionStyle") };
     private readonly InfoBar _errorBar = new() { IsClosable = false, Visibility = Visibility.Collapsed };
+    private readonly PasswordBox _retryPasswordBox = new() { PlaceholderText = "AES-256 パスワードを入力" };
+    private readonly Grid _passwordPromptGrid = new() { ColumnSpacing = 8, Visibility = Visibility.Collapsed };
     private readonly Button _actionBtn;
+    private string? _activePassword;
 
     private double _latestRatio;
     private long _latestProcessedBytes;
@@ -49,12 +53,27 @@ public sealed class GzipProgressWindow : Window
     public GzipProgressWindow(GzipJobRequest job)
     {
         _job = job;
+        _activePassword = job.Password;
         Title = "Essential Gzip";
         ExtendsContentIntoTitleBar = true;
         TryConfigureMica();
-        CenterAndResize(500, 270);
+        CenterAndResize(500, 296);
 
         _actionBtn = FluentKit.CreateSecondaryButton("中止", (_, _) => OnActionButtonClicked());
+        var unlockBtn = FluentKit.CreatePrimaryButton("復号して展開", (_, _) => RetryWithEnteredPassword());
+        _passwordPromptGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _passwordPromptGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(_retryPasswordBox, 0);
+        Grid.SetColumn(unlockBtn, 1);
+        _passwordPromptGrid.Children.Add(_retryPasswordBox);
+        _passwordPromptGrid.Children.Add(unlockBtn);
+        _retryPasswordBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Windows.System.VirtualKey.Enter)
+            {
+                RetryWithEnteredPassword();
+            }
+        };
 
         string actionTitle = job.Action switch
         {
@@ -119,6 +138,7 @@ public sealed class GzipProgressWindow : Window
                 _progressBar,
                 pctEtaGrid,
                 _errorBar,
+                _passwordPromptGrid,
                 footerGrid
             }
         };
@@ -278,7 +298,8 @@ public sealed class GzipProgressWindow : Window
                     _job.ChunkLengthBytes,
                     _job.GpuEnabledInProfile,
                     progress,
-                    _cts.Token);
+                    _cts.Token,
+                    _activePassword);
             }
             else if (_job.Action == "pack-cga")
             {
@@ -335,7 +356,10 @@ public sealed class GzipProgressWindow : Window
                     _job.Backend,
                     _job.GpuEnabledInProfile,
                     progress,
-                    _cts.Token);
+                    _cts.Token,
+                    _activePassword,
+                    scanMalware: true,
+                    inheritMotw: true);
             }
 
             _finishedOrFailed = true;
@@ -359,16 +383,61 @@ public sealed class GzipProgressWindow : Window
         }
         catch (Exception ex)
         {
-            _finishedOrFailed = true;
             _uiTimer.Stop();
             _progressBar.IsIndeterminate = false;
-            _etaBlock.Text = "エラーが発生しました";
+            bool needsPassword = _job.Action == "unpack" &&
+                (ex.Message.Contains("パスワードが必要", StringComparison.Ordinal) ||
+                 ex.Message.Contains("パスワード不一致", StringComparison.Ordinal) ||
+                 ex.Message.Contains("パスワードが一致しません", StringComparison.Ordinal));
+
+            if (needsPassword)
+            {
+                _etaBlock.Text = "パスワード入力が必要です";
+                FluentKit.SetInfoBar(_errorBar, ex.Message, InfoBarSeverity.Warning);
+                _errorBar.Visibility = Visibility.Visible;
+                _passwordPromptGrid.Visibility = Visibility.Visible;
+                _actionBtn.IsEnabled = true;
+                _actionBtn.Content = "閉じる";
+                _finishedOrFailed = true;
+                _retryPasswordBox.Focus(FocusState.Programmatic);
+                return;
+            }
+
+            _finishedOrFailed = true;
+            _etaBlock.Text = ex.Message.Contains("マルウェア検知", StringComparison.Ordinal)
+                ? "Windows Defender によりブロックされました"
+                : "エラーが発生しました";
             FluentKit.SetInfoBar(_errorBar, ex.Message, InfoBarSeverity.Error);
             _errorBar.Visibility = Visibility.Visible;
+            _passwordPromptGrid.Visibility = Visibility.Collapsed;
             _actionBtn.IsEnabled = true;
             _actionBtn.Content = "閉じる";
             _tcs.TrySetException(ex);
         }
+    }
+
+    private void RetryWithEnteredPassword()
+    {
+        string entered = _retryPasswordBox.Password;
+        if (string.IsNullOrEmpty(entered)) return;
+        _activePassword = entered;
+        _finishedOrFailed = false;
+        _errorBar.Visibility = Visibility.Collapsed;
+        _passwordPromptGrid.Visibility = Visibility.Collapsed;
+        _progressBar.IsIndeterminate = true;
+        _progressBar.Value = 0;
+        _latestRatio = 0;
+        _latestProcessedBytes = 0;
+        _latestTotalBytes = 0;
+        _smoothedBytesPerSec = 0;
+        _etaBlock.Text = "復号・展開を再開しています...";
+        _actionBtn.Content = "中止";
+        _actionBtn.IsEnabled = true;
+        _cts.Dispose();
+        _cts = new CancellationTokenSource();
+        _sw.Restart();
+        _uiTimer.Start();
+        _ = ExecuteAsync();
     }
 
     private static string MakeUniqueSiblingPath(string basePath)

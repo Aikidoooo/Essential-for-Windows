@@ -32,6 +32,7 @@ public sealed class GzipView : UserControl
     private readonly ComboBox _formatBox = new() { Header = "アーカイブ形式", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox _backendBox = new() { Header = "実行バックエンド", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox _chunkBox = new() { Header = "CGA1 チャンク長", HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly PasswordBox _passwordBox = new() { Header = "パスワード (任意 · AES-256)", PlaceholderText = "空欄で暗号化なし" };
     private readonly Button _runBtn;
     private readonly Button _enableGzipInlineBtn;
     private readonly InfoBar _profileGuardBar = FluentKit.CreateStatusInfoBar("");
@@ -175,13 +176,21 @@ public sealed class GzipView : UserControl
         var optRow1 = FluentKit.CreateTwoColumnGrid(_modeBox, _formatBox, 12);
         var optRow2 = FluentKit.CreateTwoColumnGrid(_backendBox, _chunkBox, 12);
 
+        _passwordBox.PasswordChanged += (_, _) =>
+        {
+            if (SelectedMode == GzipOperationMode.Pack && !string.IsNullOrEmpty(_passwordBox.Password) && _formatBox.SelectedIndex != 1)
+            {
+                _formatBox.SelectedIndex = 1;
+            }
+        };
+
         _runBtn = FluentKit.CreatePrimaryButton("実行する", async (_, _) => await ExecuteOperationAsync());
         _runBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
 
         var leftCard = FluentKit.CreateWidgetCard("圧縮・展開・検証", "\uE7B8", 0xFF0099BCu, new StackPanel
         {
             Spacing = 12,
-            Children = { inGrid, outGrid, optRow1, optRow2, _runBtn, _progressBar, _statusBar, _statsDetailText }
+            Children = { inGrid, outGrid, optRow1, optRow2, _passwordBox, _runBtn, _progressBar, _statusBar, _statsDetailText }
         });
 
         // 右列：構造検査＋CPU/GPU ベンチマークラボ
@@ -358,6 +367,7 @@ public sealed class GzipView : UserControl
         _formatBox.IsEnabled = mode == GzipOperationMode.Pack;
         _chunkBox.IsEnabled = mode == GzipOperationMode.Pack && SelectedFormat == GzipArchiveFormat.Cga;
         _backendBox.IsEnabled = mode != GzipOperationMode.Inspect;
+        _passwordBox.IsEnabled = mode != GzipOperationMode.Inspect;
 
         _runBtn.Content = mode switch
         {
@@ -535,8 +545,9 @@ public sealed class GzipView : UserControl
                 string output = _outputBox.Text.Trim();
                 if (string.IsNullOrWhiteSpace(output)) throw new InvalidOperationException("出力先パスを指定してください。");
 
+                string? password = string.IsNullOrEmpty(_passwordBox.Password) ? null : _passwordBox.Password;
                 string action = mode == GzipOperationMode.Pack
-                    ? ((inputs.Count > 1 || SelectedFormat == GzipArchiveFormat.Zip) ? "pack-zip" : "pack-cga")
+                    ? ((inputs.Count > 1 || SelectedFormat == GzipArchiveFormat.Zip || password is not null) ? "pack-zip" : "pack-cga")
                     : "unpack";
 
                 var win = new GzipProgressWindow(new GzipJobRequest(
@@ -545,7 +556,8 @@ public sealed class GzipView : UserControl
                     output,
                     inputs,
                     profileGzipOn,
-                    SelectedChunkLength));
+                    SelectedChunkLength,
+                    password));
                 win.Activate();
 
                 var stats = await win.CompletionTask;
@@ -575,8 +587,9 @@ public sealed class GzipView : UserControl
                 else
                 {
                     _inspectSummaryText.Text =
-                        $"形式: {info.Format} · エントリ総数: {info.EntryCount}（ファイル {info.FileCount} / フォルダ {info.DirectoryCount}）\n" +
-                        $"宣言展開総量: {info.DeclaredUncompressedBytes:N0} B";
+                        $"形式: {info.Format} · 暗号化: {(info.Encrypted ? "AES-256 あり" : "なし")}\n" +
+                        $"エントリ総数: {info.EntryCount}（ファイル {info.FileCount} / フォルダ {info.DirectoryCount}）\n" +
+                        $"宣言展開総量: {info.DeclaredUncompressedBytes:N0} B · 展開保護: Defender AMSI / MoTW 継承";
                 }
                 _lastRatioOrCrc = $"0x{info.TotalCrc32:X8}";
                 UpdateTelemetryCards();
@@ -586,7 +599,8 @@ public sealed class GzipView : UserControl
             {
                 _progressBar.Visibility = Visibility.Visible;
                 _progressBar.IsIndeterminate = true;
-                var stats = await _engine.VerifyAsync(inputs[0], SelectedBackend, profileGzipOn);
+                string? password = string.IsNullOrEmpty(_passwordBox.Password) ? null : _passwordBox.Password;
+                var stats = await _engine.VerifyAsync(inputs[0], SelectedBackend, profileGzipOn, password);
                 _inspectSummaryText.Text =
                     $"実データ・CRC 完全性検証 OK\n" +
                     $"復元総量: {stats.OutputBytes:N0} B · 処理経路: {stats.BackendUsed}\n" +

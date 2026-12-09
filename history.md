@@ -826,3 +826,55 @@
     - 現在版 (`0.1.0`): `CHECK_0_1_0=UpToDate | 最新版 (v0.1.0) を使用中です`
     - 旧版想定 (`0.0.9`): `CHECK_0_0_9=UpdateAvailable | TAG=v0.1.0 | ASSET=Essential-0.1.0-win-x64.zip | SIZE=151136659 | SHA=f522fb5e661c8317fdcfac85e59befb06d85b8d47c8ca33050c7ae55ab384f38`
     - 実 CDN からのダウンロード・SHA-256 整合性検証・ZipSlip チェック・展開ステージング: `DOWNLOAD_AND_STAGE_OK=True`
+
+
+---
+
+## 36. Gzip 展開時 Windows Defender (AMSI) 並列スキャン・WinZip AES-256 暗号化・非管理者設計 (`asInvoker`)・Mark of the Web 継承
+
+- **目的**:
+  - 悪意ある圧縮アーカイブからの被害防御を実運用レベルへ引き上げるため、展開時の Windows Defender 連携マルウェアスキャン、WinZip AE-2 準拠 AES-256 暗号化/復号、管理者権限を使わない標準ユーザー (`asInvoker`) 設計、および NTFS Mark of the Web (`:Zone.Identifier`) 継承を統合しつつ、最速クラスの展開速度を維持する。
+- **新規作成・変更ファイル**:
+  - [security.rs](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\src\gzip_engine\security.rs)（新規）:
+    - Windows 標準 `amsi.dll` を動的ロードし、`OnceLock` キャッシュ済み `HAMSICONTEXT` とスレッド毎の RAII `AmsiSession` (`ThreadAmsiScanner`) により標準ユーザー権限で並列マルウェアスキャンを実行（`AMSI_RESULT >= 32768` および `16384..=20479` を脅威判定）。
+    - 速度と検知率を両立するため、2 MiB 以下のファイルは 100% 全量スキャン、2 MiB 超の大容量ファイルは展開パイプライン上で先頭 256 KiB + 末尾 64 KiB を再読み込みなしで並列スキャンし、OS の Windows Defender リアルタイム保護および MoTW 継承と多層防御を構成。
+    - NTFS 代替データストリーム `<archive>:Zone.Identifier` を 1 回だけ安全に読み込み（64 KiB 上限、`ZoneId=0` はゼロオーバーヘッドで無視、不正内容は `ZoneId=3` へサニタイズ）、全展開ファイルへ `:Zone.Identifier` を並列継承する `read_mark_of_the_web` / `apply_mark_of_the_web` を実装。
+  - [zip_crypto.rs](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\src\gzip_engine\zip_crypto.rs)（新規）:
+    - WinZip AES-256（AE-2 / Compression Method `99` / Extra Field `0x9901`）の暗号化・復号を実装（AE-1/AE-2 の AES-128/192/256 復号にも対応）。
+    - PBKDF2-HMAC-SHA1 (1000 反復) + `Zeroizing` 鍵バッファ消去 + 定数時間認証タグ検証 (HMAC-SHA1-80) + AES-NI 4 ブロック並列 CTR 暗号化/復号 + 256 MiB 超ファイル向けストリーミング暗号化器 (`WinZipAes256StreamEncryptor`) を実装。
+  - [Cargo.toml](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\Cargo.toml): `aes`, `hmac`, `pbkdf2`, `sha1`, `getrandom`, `zeroize` を追加。
+  - [mod.rs](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\src\gzip_engine\mod.rs) / [zip_archive.rs](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\src\gzip_engine\zip_archive.rs):
+    - `GzipError::{MalwareDetected, PasswordRequired, InvalidPassword}` を追加。
+    - ZIP 並列展開（単発エントリ / チャンク並列 `EGP1` / AES-256 復号）および CGA1 展開へインライン Defender AMSI スキャンと MoTW 継承を統合。マルウェア検知時はフォールバックせず即座に中断し、ステージングディレクトリごと破棄して未公開のまま終了。
+    - `zip` クレート 2.6.1 がパース時に `0x9901` を剥がす仕様に対応し、暗号化エントリ時のみ Central Directory 生レコードから `0x9901` を直接読み取る `read_winzip_aes_from_central_header` を実装。
+  - [essential_gzip.rs](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\src\bin\essential_gzip.rs) / [lib.rs](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\src\lib.rs):
+    - CLI に `-p` / `--password`、`--no-scan`、`--no-motw` オプションを追加。
+    - 既存 C-ABI の互換性を維持しつつ `essential_gzip_pack_paths_secure` / `essential_gzip_unpack_paths_secure` / `essential_gzip_verify_path_secure` をエクスポート。
+  - [app.manifest](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.App\app.manifest): `<requestedExecutionLevel level="asInvoker" uiAccess="false" />` を明示宣言し、通常の圧縮・展開・AMSI・MoTW・AES-256 すべてを非管理者権限で完結する構成を固定。
+  - [EssentialNativeCore.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.Core\Native\EssentialNativeCore.cs) / [GzipEngine.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.Core\Features\Gzip\GzipEngine.cs):
+    - 新 C-ABI 関数を P/Invoke 連携し、パスワードバイト配列を `Array.Clear` で即座に消去。`GzipInspectInfo.Encrypted` と `PackManyAsync` / `UnpackManyAsync` / `VerifyAsync` の暗号化・スキャン・MoTW オプションを追加。
+  - [GzipView.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.App\Views\Features\GzipView.cs) / [GzipProgressWindow.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.App\UI\Platform\GzipProgressWindow.cs):
+    - Gzip 画面に `PasswordBox`（任意 AES-256）と検査結果の暗号化・Defender AMSI / MoTW 表示を追加。
+    - 専用進捗ウィンドウ（右クリックメニュー展開含む）に暗号化 ZIP 用のインラインパスワード再入力 UI（`復号して展開`）と Windows Defender 検知ブロック時の明確な警告表示を追加。
+  - [NativeCoreTests.cs](D:\#AI開発\大型アプリ\Essential\Windows\tests\Essential.Core.Tests\NativeCoreTests.cs): AES-256 暗号化・検証・誤パスワード拒否・MoTW 継承の C# ネイティブ統合テストを追加。
+- **検証・ベンチマーク結果（全編集および Release パッケージ化後の実測、標準ユーザー `IS_ADMIN=False`）**:
+  - **自動テスト**:
+    - Rust (`essential-core-win` `cargo test`): **24 passed / 0 failed**（実機 Windows Defender AMSI による AES-256 ZIP 内 68B EICAR 公開前ブロックテスト `defender_amsi_blocks_eicar_inside_encrypted_zip_before_publish` 含む、警告 0）
+    - Rust COM Shell Extension (`essential-gzip-shell` `cargo test`): **1 passed / 0 failed**
+    - .NET (`Essential.Core.Tests` `dotnet test -c Release`): **34 passed / 0 failed / 0 skipped**（0 警告 / 0 エラー）
+  - **7-Zip 双方向 AES-256 互換 & MoTW 検証**:
+    - Essential Gzip AES-256 ZIP → `7z t` / `7z x` SHA-256 完全一致 (`INTEROP_EG_TO_7Z=OK`)
+    - 7-Zip `-mem=AES256` ZIP（`:Zone.Identifier` `ZoneId=3` 付与）→ Essential Gzip 展開 SHA-256 完全一致＋全展開ファイルへの `ZoneId=3` 継承確認 (`INTEROP_7Z_TO_EG_AND_MOTW=OK`)
+  - **`Sunflower-beta2`（14 ファイル / 669,079,667 bytes / 638.08 MiB）実測速度（3 回試行中央値・全 14 ファイル SHA-256 完全一致）**:
+    - **平文 ZIP 圧縮**: **`636 ms`**（試行: 626, 636, 693 ms / `468,268,970` bytes）→ 7-Zip 平文 (`7,905 ms`) 比 **約 12.4 倍高速**
+    - **平文 ZIP 展開（Defender AMSI 並列スキャン有効・デフォルト）**: **`341 ms`**（試行: 341, 330, 374 ms）→ 7-Zip 平文 (`1,669 ms`) 比 **約 4.9 倍高速**（`--no-scan` 中央値 `263 ms` 比の純増わずか `+78 ms`）
+    - **AES-256 暗号化 ZIP 圧縮**: **`827 ms`**（試行: 827, 820, 860 ms / `468,269,670` bytes）→ 7-Zip `-mem=AES256` (`9,131 ms`) 比 **約 11.0 倍高速**（`7z t` 検証通過）
+    - **AES-256 暗号化 ZIP 展開（復号＋HMAC 検証＋Defender AMSI 有効）**: **`373 ms`**（試行: 390, 363, 373 ms）→ 7-Zip `-mem=AES256` 展開 (`1,745 ms`, 試行: 1745, 1805, 1737 ms) 比 **約 4.7 倍高速**
+  - **非管理者権限・配布成果物・WinUI 3 E2E**:
+    - `Essential.exe` の `level="asInvoker"` マニフェスト埋め込み確認 (`EXE_HAS_AS_INVOKER=True`)
+    - WinUI 3 専用進捗ウィンドウ E2E (`pack-zip` → MoTW 付き `unpack` + 自動クローズ): `WINUI_E2E_PACK_EXIT=0`, `WINUI_E2E_UNPACK_EXIT=0`, `WINUI_E2E_UNPACK_SHA256_AND_MOTW=OK`
+    - メインアプリ起動スモーク: `APP_SMOKE_ALIVE=True` / `Sunflower-beta2` 無傷確認 (`FILES:14, BYTES:669079667`)
+    - `Build-ReleasePackage.ps1` 完了成果物:
+      - [Essential-0.1.0-win-x64.exe](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.0-win-x64.exe) (`296,828,411` bytes, SHA-256: `8e38934a58b4fdcccd0a530f98f3a533f520148c50dd9a6b942b51cc52aabfc9`)
+      - [Essential-0.1.0-win-x64.zip](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.0-win-x64.zip) (`151,307,180` bytes, SHA-256: `f3142664bcdfc1039d1aaa01b54c80a0574c352b2317adf34985986420e466ea`, `7z t` 合格)
+      - [SHA256SUMS.txt](D:\#AI開発\大型アプリ\Essential\Windows\dist\SHA256SUMS.txt)

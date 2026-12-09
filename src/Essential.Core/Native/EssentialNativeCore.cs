@@ -157,6 +157,36 @@ public static partial class EssentialNativeCore
         IntPtr userData,
         out IntPtr outJsonPtr, out int outJsonLen);
 
+    [LibraryImport(LibraryName, EntryPoint = "essential_gzip_pack_paths_secure")]
+    private static unsafe partial byte NativeGzipPackPathsSecure(
+        byte* pathsJoinedUtf8, int pathsLen,
+        byte* outPathUtf8, int outPathLen,
+        int formatId, int backendId, uint chunkLen,
+        byte* passwordUtf8, int passwordLen,
+        IntPtr cancelFlagPtr,
+        IntPtr progressCbPtr,
+        IntPtr userData,
+        out IntPtr outJsonPtr, out int outJsonLen);
+
+    [LibraryImport(LibraryName, EntryPoint = "essential_gzip_unpack_paths_secure")]
+    private static unsafe partial byte NativeGzipUnpackPathsSecure(
+        byte* pathsJoinedUtf8, int pathsLen,
+        byte* outPathUtf8, int outPathLen,
+        int backendId,
+        byte* passwordUtf8, int passwordLen,
+        byte scanMalware, byte inheritMotw,
+        IntPtr cancelFlagPtr,
+        IntPtr progressCbPtr,
+        IntPtr userData,
+        out IntPtr outJsonPtr, out int outJsonLen);
+
+    [LibraryImport(LibraryName, EntryPoint = "essential_gzip_verify_path_secure")]
+    private static unsafe partial byte NativeGzipVerifyPathSecure(
+        byte* inUtf8, int inLen,
+        int backendId,
+        byte* passwordUtf8, int passwordLen,
+        out IntPtr outJsonPtr, out int outJsonLen);
+
     /// <summary>
     /// ネイティブ DLL が利用可能かどうかを返す。
     /// </summary>
@@ -816,6 +846,172 @@ public static partial class EssentialNativeCore
         {
             GC.KeepAlive(cbDelegate);
             Marshal.FreeHGlobal(cancelPtr);
+        }
+    }
+
+    /// <summary>
+    /// 複数パス対応・AES-256 暗号化（パスワード任意）・進捗＆キャンセル付き圧縮を実行する。
+    /// </summary>
+    public static unsafe bool TryGzipPackPathsSecure(
+        IReadOnlyList<string> inputPaths,
+        string outputPath,
+        int formatId,
+        int backendId,
+        uint chunkLen,
+        string? password,
+        CancellationToken ct,
+        Action<ulong, ulong, int>? onProgress,
+        out string payloadOrError)
+    {
+        if (string.IsNullOrEmpty(password))
+        {
+            return TryGzipPackPathsWithProgress(
+                inputPaths, outputPath, formatId, backendId, chunkLen, ct, onProgress, out payloadOrError);
+        }
+
+        payloadOrError = string.Empty;
+        IntPtr cancelPtr = Marshal.AllocHGlobal(1);
+        Marshal.WriteByte(cancelPtr, 0);
+        GzipNativeProgressCallback? cbDelegate = onProgress is null
+            ? null
+            : (r, t, ph, _) => onProgress(r, t, ph);
+        IntPtr cbPtr = cbDelegate is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(cbDelegate);
+
+        using var reg = ct.Register(() =>
+        {
+            try { Marshal.WriteByte(cancelPtr, 1); } catch { }
+        });
+
+        byte[] pwBytes = Encoding.UTF8.GetBytes(password);
+        try
+        {
+            byte[] joinedBytes = Encoding.UTF8.GetBytes(string.Join("\n", inputPaths));
+            byte[] outBytes = Encoding.UTF8.GetBytes(outputPath);
+            fixed (byte* pIn = joinedBytes)
+            fixed (byte* pOut = outBytes)
+            fixed (byte* pPw = pwBytes)
+            {
+                byte ok = NativeGzipPackPathsSecure(
+                    pIn, joinedBytes.Length,
+                    pOut, outBytes.Length,
+                    formatId, backendId, chunkLen,
+                    pPw, pwBytes.Length,
+                    cancelPtr, cbPtr, IntPtr.Zero,
+                    out var ptr, out var len);
+                payloadOrError = ConsumeNativeUtf8(ptr, len);
+                return ok == 1;
+            }
+        }
+        catch (Exception ex)
+        {
+            payloadOrError = ex.Message;
+            return false;
+        }
+        finally
+        {
+            Array.Clear(pwBytes, 0, pwBytes.Length);
+            GC.KeepAlive(cbDelegate);
+            Marshal.FreeHGlobal(cancelPtr);
+        }
+    }
+
+    /// <summary>
+    /// パスワード・Windows Defender AMSI スキャン・Mark of the Web 継承指定付き展開を実行する。
+    /// </summary>
+    public static unsafe bool TryGzipUnpackPathsSecure(
+        IReadOnlyList<string> inputPaths,
+        string outputPath,
+        int backendId,
+        string? password,
+        bool scanMalware,
+        bool inheritMotw,
+        CancellationToken ct,
+        Action<ulong, ulong, int>? onProgress,
+        out string payloadOrError)
+    {
+        payloadOrError = string.Empty;
+        IntPtr cancelPtr = Marshal.AllocHGlobal(1);
+        Marshal.WriteByte(cancelPtr, 0);
+        GzipNativeProgressCallback? cbDelegate = onProgress is null
+            ? null
+            : (r, t, ph, _) => onProgress(r, t, ph);
+        IntPtr cbPtr = cbDelegate is null ? IntPtr.Zero : Marshal.GetFunctionPointerForDelegate(cbDelegate);
+
+        using var reg = ct.Register(() =>
+        {
+            try { Marshal.WriteByte(cancelPtr, 1); } catch { }
+        });
+
+        byte[] pwBytes = string.IsNullOrEmpty(password) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(password);
+        try
+        {
+            byte[] joinedBytes = Encoding.UTF8.GetBytes(string.Join("\n", inputPaths));
+            byte[] outBytes = Encoding.UTF8.GetBytes(outputPath);
+            fixed (byte* pIn = joinedBytes)
+            fixed (byte* pOut = outBytes)
+            fixed (byte* pPw = pwBytes)
+            {
+                byte ok = NativeGzipUnpackPathsSecure(
+                    pIn, joinedBytes.Length,
+                    pOut, outBytes.Length,
+                    backendId,
+                    pwBytes.Length > 0 ? pPw : null, pwBytes.Length,
+                    (byte)(scanMalware ? 1 : 0),
+                    (byte)(inheritMotw ? 1 : 0),
+                    cancelPtr, cbPtr, IntPtr.Zero,
+                    out var ptr, out var len);
+                payloadOrError = ConsumeNativeUtf8(ptr, len);
+                return ok == 1;
+            }
+        }
+        catch (Exception ex)
+        {
+            payloadOrError = ex.Message;
+            return false;
+        }
+        finally
+        {
+            if (pwBytes.Length > 0) Array.Clear(pwBytes, 0, pwBytes.Length);
+            GC.KeepAlive(cbDelegate);
+            Marshal.FreeHGlobal(cancelPtr);
+        }
+    }
+
+    /// <summary>
+    /// パスワード指定可能な CGA1 / ZIP 完全性検証をネイティブコアで実行する。
+    /// </summary>
+    public static unsafe bool TryGzipVerifyPathSecure(
+        string inputPath,
+        int backendId,
+        string? password,
+        out string payloadOrError)
+    {
+        if (string.IsNullOrEmpty(password))
+        {
+            return TryGzipVerifyPath(inputPath, backendId, out payloadOrError);
+        }
+        payloadOrError = string.Empty;
+        byte[] pwBytes = Encoding.UTF8.GetBytes(password);
+        try
+        {
+            byte[] inBytes = Encoding.UTF8.GetBytes(inputPath);
+            fixed (byte* pIn = inBytes)
+            fixed (byte* pPw = pwBytes)
+            {
+                byte ok = NativeGzipVerifyPathSecure(
+                    pIn, inBytes.Length, backendId, pPw, pwBytes.Length, out var ptr, out var len);
+                payloadOrError = ConsumeNativeUtf8(ptr, len);
+                return ok == 1;
+            }
+        }
+        catch (Exception ex)
+        {
+            payloadOrError = ex.Message;
+            return false;
+        }
+        finally
+        {
+            Array.Clear(pwBytes, 0, pwBytes.Length);
         }
     }
 }
