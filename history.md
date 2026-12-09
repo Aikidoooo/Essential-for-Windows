@@ -878,3 +878,30 @@
       - [Essential-0.1.0-win-x64.exe](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.0-win-x64.exe) (`296,828,411` bytes, SHA-256: `8e38934a58b4fdcccd0a530f98f3a533f520148c50dd9a6b942b51cc52aabfc9`)
       - [Essential-0.1.0-win-x64.zip](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.0-win-x64.zip) (`151,307,180` bytes, SHA-256: `f3142664bcdfc1039d1aaa01b54c80a0574c352b2317adf34985986420e466ea`, `7z t` 合格)
       - [SHA256SUMS.txt](D:\#AI開発\大型アプリ\Essential\Windows\dist\SHA256SUMS.txt)
+
+
+---
+
+## 37. Essential for Windows `v0.1.1` バージョン更新・GitHub Releases 公開・自動更新疎通確認
+
+- **公開先リポジトリ / リリース URL**:
+  - リポジトリ: https://github.com/Aikidoooo/Essential-for-Windows (`main` コミット `cdb25b3`)
+  - 公開リリース (`v0.1.1` / `Latest`): https://github.com/Aikidoooo/Essential-for-Windows/releases/tag/v0.1.1
+- **バージョン更新・リポジトリ整備ファイル**:
+  - [.gitignore](D:\#AI開発\大型アプリ\Essential\Windows\.gitignore): `bin/` の一括除外を `/bin/`, `src/*/bin/`, `tests/*/bin/` に限定し、[essential_gzip.rs](D:\#AI開発\大型アプリ\Essential\Windows\native\essential-core-win\src\bin\essential_gzip.rs) をリポジトリ追跡対象に追加。
+  - [Essential.App.csproj](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.App\Essential.App.csproj) / [Essential.Core.csproj](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.Core\Essential.Core.csproj) / [Essential.SingleExe.csproj](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.SingleExe\Essential.SingleExe.csproj): `Version` を `0.1.1`、`AssemblyVersion` / `FileVersion` を `0.1.1.0` へ更新。
+  - [app.manifest](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.App\app.manifest): `assemblyIdentity version` を `0.1.1.0` へ更新（`asInvoker` 維持）。
+  - [UpdatePolicy.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.Core\Update\UpdatePolicy.cs) / [Program.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Essential.SingleExe\Program.cs) / [WindowsInstallMetadata.cs](D:\#AI開発\大型アプリ\Essential\Windows\src\Shared\WindowsInstallMetadata.cs) / [Build-ReleasePackage.ps1](D:\#AI開発\大型アプリ\Essential\Windows\scripts\Build-ReleasePackage.ps1): フォールバックバージョンを `0.1.1` へ統一。
+  - [README.md](D:\#AI開発\大型アプリ\Essential\Windows\README.md): タイトル・ダウンロードファイル名 (`Essential-0.1.1-win-x64.exe` / `.zip`)・Gzip セキュリティ機能説明を更新。
+- **公開アセット (`v0.1.1`)**:
+  - [Essential-0.1.1-win-x64.exe](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.1-win-x64.exe) (`296,828,411 bytes`, SHA-256: `19b4c9c1a2fc40561dbc581d5872b310c113404643b58035fb50511aa7d0aa4c`, FileVersion `0.1.1.0`)
+  - [Essential-0.1.1-win-x64.zip](D:\#AI開発\大型アプリ\Essential\Windows\dist\Essential-0.1.1-win-x64.zip) (`151,307,270 bytes`, SHA-256: `4cf906e004c3af1af71b81deb7fc2da8be801e206e90777ddac6906829eae75c`, `7z t` 合格)
+  - [SHA256SUMS.txt](D:\#AI開発\大型アプリ\Essential\Windows\dist\SHA256SUMS.txt) (`188 bytes`)
+- **検証結果（テスト・実機スモーク・本番自動更新疎通）**:
+  - Rust (`essential-core-win` `cargo test`): **24 passed / 0 failed** / (`essential-gzip-shell`): **1 passed / 0 failed**
+  - .NET (`Essential.Core.Tests` `dotnet test -c Release`): **34 passed / 0 failed / 0 skipped**
+  - `Essential-0.1.1-win-x64.exe` 実機起動スモーク: `WRAPPER_EXIT=0, ELAPSED_MS=2428, CHILD_PID=30200, ALIVE=True, DEPLOYED_VER=0.1.1+..., UNINSTALL_REG_DISPLAY_VER=0.1.1, QUIET_UNINSTALL_EXIT=0`
+  - 本番 `https://api.github.com/repos/Aikidoooo/Essential-for-Windows/releases/latest` に対する `GitHubUpdateRepository` 実機疎通確認:
+    - 現在版 (`0.1.1`): `CHECK_0_1_1=UpToDate | 最新版 (v0.1.1) を使用中です`
+    - 旧版 (`0.1.0`): `CHECK_0_1_0=UpdateAvailable | TAG=v0.1.1 | ASSET=Essential-0.1.1-win-x64.zip | SIZE=151307270 | SHA=4cf906e004c3af1af71b81deb7fc2da8be801e206e90777ddac6906829eae75c`
+    - 実 CDN ダウンロード・SHA-256 整合性検証・ZipSlip チェック・展開ステージング (`Essential.exe` / `essential_core.dll` 同梱確認): `DOWNLOAD_AND_STAGE_OK=True | NATIVE=True`
